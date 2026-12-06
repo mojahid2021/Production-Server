@@ -16,7 +16,7 @@ DASHBOARD_PATH="/var/lib/grafana/dashboards/applications/04-pm2-per-process-anal
 
 echo "Adding PM2 Per-Process Analytics Dashboard to Grafana..."
 
-# Create the dashboard file
+mkdir -p "$(dirname "$DASHBOARD_PATH")"
 cat > "$DASHBOARD_PATH" <<'PERPROCASH'
 {
   "annotations": { "list": [] },
@@ -416,7 +416,7 @@ echo ""
 echo "Restarting Grafana to pick up the new dashboards..."
 
 # Restart Grafana to load the new dashboard provisioning
-systemctl restart grafana-server 2>/dev/null || sudo systemctl restart grafana-server
+systemctl restart grafana-server
 
 sleep 3
 

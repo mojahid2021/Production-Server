@@ -66,6 +66,7 @@ OPEN_EMAIL_PORTS=false
 CUSTOM_PORTS=""
 USER_PW=""    # captured (hidden) deploy-user password for informational/confirmation use
 ROOT_PW=""    # captured (hidden) root password for informational/confirmation use
+PKG_MGR=""    # set by check_dependencies(); used by _pkg_install and late-stage install helpers
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  COLORS
@@ -104,7 +105,9 @@ section()     {
 section_end() { echo -e "  ${PRP}${DIM}└${HR:0:60}${R}"; echo ""; }
 
 run() {
-    eval "$*" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+    local _rc=0
+    eval "$1" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || _rc=$?
+    return $_rc
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -282,7 +285,7 @@ prompt_inputs() {
                 continue
             fi
             if ! [[ "$USERNAME" =~ ^[a-z][a-z0-9_-]{1,30}$ ]]; then
-                _warn "Invalid username — must start with a lowercase letter, max 31 chars."
+                _warn "Invalid username — must start with a lowercase letter, 2–31 chars total."
                 USERNAME=""
                 continue
             fi
@@ -346,19 +349,21 @@ prompt_inputs() {
     fi
 
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 3 — Node.js version
+    # STEP 3 — Node.js version  (skipped when --no-nvm)
     # ══════════════════════════════════════════════════════════════════════════
-    _step 3 5 "Node.js Version"
-    _hint "Which Node.js version to install via NVM."
-    _hint "Options: 18  20  22  lts/*     Recommended: 20"
-    _hint "Press Enter to accept the default: ${WHT}${NODE_VER}${GRY}"
-    echo -e "  ${PRP}${BOLD}│${R}"
-    _prompt && get_input && _node_input="$REPLY"
-    if [[ -n "$_node_input" ]]; then
-        NODE_VER="$_node_input"
+    if $INSTALL_NVM; then
+        _step 3 5 "Node.js Version"
+        _hint "Which Node.js version to install via NVM."
+        _hint "Options: 18  20  22  lts/*     Recommended: 20"
+        _hint "Press Enter to accept the default: ${WHT}${NODE_VER}${GRY}"
+        echo -e "  ${PRP}${BOLD}│${R}"
+        _prompt && get_input && _node_input="$REPLY"
+        if [[ -n "$_node_input" ]]; then
+            NODE_VER="$_node_input"
+        fi
+        _ok "Node.js version:  ${WHT}${BOLD}v${NODE_VER}${R}"
+        _step_end
     fi
-    _ok "Node.js version:  ${WHT}${BOLD}v${NODE_VER}${R}"
-    _step_end
 
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 4 — Additional Firewall Ports
@@ -603,11 +608,21 @@ preflight() {
 #  Called from preflight() before any other work is performed.
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+_pkg_install() {
+    local pkg_apt="$1" pkg_dnf="${2:-$1}" pkg_pac="${3:-$1}"
+    case "$PKG_MGR" in
+        apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt"  \
+                    2>&1 | grep -E '(Setting up|already installed)' || true ;;
+        dnf)    dnf     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
+        yum)    yum     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
+        pacman) pacman  -Sy --noconfirm "$pkg_pac" 2>&1 | grep -E '(installing|up to date)' || true ;;
+    esac
+}
+
 check_dependencies() {
     info "Checking required tools and libraries..."
 
     # ── Detect package manager ───────────────────────────────────────────────
-    local PKG_MGR=""
     if   command -v apt-get &>/dev/null; then PKG_MGR="apt"
     elif command -v dnf     &>/dev/null; then PKG_MGR="dnf"
     elif command -v yum     &>/dev/null; then PKG_MGR="yum"
@@ -615,18 +630,6 @@ check_dependencies() {
     else die "No supported package manager found (apt/dnf/yum/pacman). Cannot auto-install dependencies."
     fi
     info "Package manager: ${PKG_MGR}"
-
-    # ── Helper: install a package ────────────────────────────────────────────
-    _pkg_install() {
-        local pkg_apt="$1" pkg_dnf="${2:-$1}" pkg_pac="${3:-$1}"
-        case "$PKG_MGR" in
-            apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt"  \
-                        2>&1 | grep -E '(Setting up|already installed)' || true ;;
-            dnf)    dnf     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-            yum)    yum     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-            pacman) pacman  -Sy --noconfirm "$pkg_pac" 2>&1 | grep -E '(installing|up to date)' || true ;;
-        esac
-    }
 
     # Run apt-get update once if using apt and packages are likely stale
     if [[ "$PKG_MGR" == "apt" ]]; then
@@ -777,9 +780,11 @@ check_dependencies() {
     # ── 14. Cockpit & Monitoring Prerequisites ───────────────────────────────
     if $SETUP_MON; then
         info "Checking monitoring prerequisites (Cockpit Web Console)..."
-        DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            apt-transport-https ca-certificates curl gnupg tar 2>/dev/null | \
-            grep -E '(Setting up|already installed)' || true
+        if [[ "$PKG_MGR" == "apt" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                apt-transport-https ca-certificates curl gnupg tar 2>/dev/null | \
+                grep -E '(Setting up|already installed)' || true
+        fi
         ok "Monitoring prerequisites satisfied."
     else
         info "Monitoring prerequisites — skipped (--no-mon)"
@@ -800,7 +805,7 @@ create_user() {
         if [[ -n "$CUSTOM_PASS" && "$CUSTOM_PASS" != "__KEEP__" ]]; then
             PASSWORD="$CUSTOM_PASS"
             local hashed
-            hashed=$(openssl passwd -6 "$PASSWORD") || die "Failed to hash password (openssl error)."
+            hashed=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash password (openssl error)."
             usermod -p "$hashed" "$USERNAME"
             ok "Password updated for '$USERNAME'."
         else
@@ -826,7 +831,7 @@ create_user() {
         ok "User '$USERNAME' created → /home/$USERNAME"
 
         local hashed
-        hashed=$(openssl passwd -6 "$PASSWORD") || die "Failed to hash password (openssl error)."
+        hashed=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash password (openssl error)."
         [[ -n "$hashed" ]] || die "Password hash is empty — check openssl installation."
         usermod -p "$hashed" "$USERNAME"
         ok "Password set."
@@ -1046,9 +1051,9 @@ pm2_start_auto() {
     
     local script="$1"
     shift
-    
+
     # Extract app name from args or script
-    local app_name
+    local app_name prev=""
     for i in "$@"; do
         if [[ "$prev" == "--name" ]]; then
             app_name="$i"
@@ -1158,7 +1163,7 @@ install_git() {
     if command -v git &>/dev/null; then
         ok "Git already installed: $(git --version)"
     else
-        apt-get install -y git 2>&1 | tail -3 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+        _pkg_install git git git
         ok "Git installed."
     fi
 
@@ -2341,9 +2346,9 @@ setup_fail2ban() {
 
     if ! command -v fail2ban-server &>/dev/null; then
         info "fail2ban not installed — installing now..."
-        apt-get install -y fail2ban 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+        _pkg_install fail2ban fail2ban fail2ban
         if ! command -v fail2ban-server &>/dev/null; then
-            warn "fail2ban installation failed — install manually: apt-get install -y fail2ban"
+            warn "fail2ban installation failed — install manually with your package manager"
             section_end; return
         fi
         ok "fail2ban installed."

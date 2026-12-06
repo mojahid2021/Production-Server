@@ -1077,12 +1077,14 @@ CPCONF
         proxy_read_timeout    90s;
         proxy_connect_timeout 10s;
         proxy_buffering       off;
-        if (\$request_uri ~* "(union.*select|select.*from|insert.*into|drop.*table|exec\()") { return 403; }
-        if (\$request_uri ~* "(\.\.\/|%2e%2e%2f|%252e%252e|\.\.%2f)") { return 403; }
-        if (\$request_uri ~* "(<script|javascript:|vbscript:|onload=|onerror=|onclick=)") { return 403; }
-        if (\$request_uri ~* "(etc/passwd|etc/shadow|proc/self|boot\.ini)") { return 403; }
-        if (\$request_uri ~* "(base64_decode|eval\(|system\(|passthru\(|shell_exec\()") { return 403; }
 PROXY
+          [[ "$FEAT_BLOCK_ATTACKS" == "true" ]] && cat <<'ATTACKS'
+        if ($request_uri ~* "(union.*select|select.*from|insert.*into|drop.*table|exec\()") { return 403; }
+        if ($request_uri ~* "(\.\.\/|%2e%2e%2f|%252e%252e|\.\.%2f)") { return 403; }
+        if ($request_uri ~* "(<script|javascript:|vbscript:|onload=|onerror=|onclick=)") { return 403; }
+        if ($request_uri ~* "(etc/passwd|etc/shadow|proc/self|boot\.ini)") { return 403; }
+        if ($request_uri ~* "(base64_decode|eval\(|system\(|passthru\(|shell_exec\()") { return 403; }
+ATTACKS
           [[ "$FEAT_WEBSOCKET" == "true" ]] && {
             echo "        proxy_set_header   Upgrade    \$http_upgrade;"
             echo "        proxy_set_header   Connection \"upgrade\";"
@@ -1422,16 +1424,12 @@ CNF
       info "Issuer:    ${_issuer}"
       info "Expires:   ${_notafter}"
       
-      # ── Check expiration warning ────────────────────────────────────────
-      local _expire_epoch; _expire_epoch=$(openssl x509 -in "$SSL_CERT_PATH" -noout -dates 2>/dev/null | grep notAfter | cut -d= -f2 | date -f - +%s 2>/dev/null || echo 0)
-      local _now_epoch; _now_epoch=$(date +%s)
-      local _days_left; _days_left=$(( (_expire_epoch - _now_epoch) / 86400 ))
-      
-      if [[ "$_days_left" -lt 30 ]]; then
-        warn "Certificate expires in ${_days_left} days — renewal recommended"
-      elif [[ "$_days_left" -lt 0 ]]; then
-        error "Certificate has EXPIRED (${_days_left} days ago)"
+      # ── Check expiration warning (openssl -checkend is portable, no GNU date) ─
+      if ! openssl x509 -in "$SSL_CERT_PATH" -noout -checkend 0 2>/dev/null; then
+        error "Certificate has EXPIRED — replace it before proceeding"
         return 1
+      elif ! openssl x509 -in "$SSL_CERT_PATH" -noout -checkend 2592000 2>/dev/null; then
+        warn "Certificate expires within 30 days — renewal recommended"
       fi
       ;;
   esac

@@ -27,7 +27,6 @@
 # ║  USAGE                                                                       ║
 # ║    sudo ./docker.sh                     (runs everything)                    ║
 # ║    sudo ./docker.sh --no-mon            (skip monitoring integration)         ║
-# ║    sudo ./docker.sh --no-loki           (skip Loki/Promtail log pipeline)    ║
 # ║    sudo ./docker.sh -u <username>       (specify deploy user)                 ║
 # ║    sudo ./docker.sh -h                  (show this help)                      ║
 # ║                                                                              ║
@@ -45,11 +44,7 @@ readonly LOG_FILE="/var/log/docker_provision.log"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ── Monitoring component paths ────────────────────────────────────────────────
-readonly VICTORIAMETRICS_CONFIG="/etc/victoriametrics/scrape.yml"
-readonly VICTORIAMETRICS_URL="http://127.0.0.1:8428"
 readonly COCKPIT_URL="http://127.0.0.1:9090"
-readonly PROMETHEUS_CONFIG="/etc/prometheus/prometheus.yml"   # fallback
-readonly PROMETHEUS_URL="http://127.0.0.1:9090"               # fallback
 
 # ── Docker monitoring stack ────────────────────────────────────────────────────
 readonly DOCKER_METRICS_PORT=9323      # Docker daemon metrics
@@ -57,9 +52,6 @@ readonly CADVISOR_PORT=8080            # Per-container metrics
 
 # Service state tracking
 COCKPIT_EXISTS=false
-VM_EXISTS=false
-PROM_EXISTS=false
-GRAFANA_EXISTS=false
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  COLORS
@@ -99,28 +91,10 @@ section_end() { echo -e "  ${BLU}${DIM}└${HR:0:60}${R}"; }
 
 detect_existing_services() {
     COCKPIT_EXISTS=false
-    VM_EXISTS=false
-    PROM_EXISTS=false
-    GRAFANA_EXISTS=false
 
     # Check Cockpit
     if systemctl is-active --quiet cockpit.socket 2>/dev/null || command -v cockpit-bridge &>/dev/null; then
         COCKPIT_EXISTS=true
-    fi
-
-    # Check VictoriaMetrics
-    if systemctl is-active --quiet victoriametrics 2>/dev/null || [[ -f "$VICTORIAMETRICS_CONFIG" ]]; then
-        VM_EXISTS=true
-    fi
-
-    # Check Prometheus (legacy fallback)
-    if systemctl is-active --quiet prometheus 2>/dev/null || [[ -f "$PROMETHEUS_CONFIG" ]]; then
-        PROM_EXISTS=true
-    fi
-
-    # Check Grafana (legacy fallback)
-    if systemctl is-active --quiet grafana-server 2>/dev/null || command -v grafana-server &>/dev/null; then
-        GRAFANA_EXISTS=true
     fi
 }
 
@@ -131,15 +105,12 @@ detect_existing_services() {
 parse_args() {
     DEPLOY_USER="${SUDO_USER:-}"   # default: the user who ran sudo
     SETUP_MON=true                  # --no-mon disables monitoring integration
-    SETUP_LOKI=false                # Loki/Promtail disabled by default
     SETUP_CADVISOR=false            # default false (saves ~50-70MB RAM; --with-cadvisor to enable)
-    NATIVE_LOKI=false               # set to true at runtime when init.sh's native Loki is detected
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -u)               DEPLOY_USER="${2:?}"; shift 2 ;;
             --no-mon)         SETUP_MON=false;      shift ;;
-            --no-loki)        SETUP_LOKI=false;     shift ;;
             --with-cadvisor)  SETUP_CADVISOR=true;  shift ;;
             --no-cadvisor)    SETUP_CADVISOR=false; shift ;;
             -h|--help) usage ;;
@@ -240,25 +211,9 @@ preflight() {
     if $COCKPIT_EXISTS; then
         ok "Cockpit detected — will integrate container management (cockpit-podman)."
     fi
-    if $VM_EXISTS; then
-        ok "VictoriaMetrics detected — will configure Docker & cAdvisor scrape targets."
-    elif $PROM_EXISTS; then
-        ok "Legacy Prometheus detected — will configure scrape targets."
-    fi
 
-    # Check monitoring targets if monitoring is requested
-    if $SETUP_MON; then
-        if [[ -f "${VICTORIAMETRICS_CONFIG}" ]]; then
-            ok "VictoriaMetrics scrape config found: ${VICTORIAMETRICS_CONFIG}"
-        elif [[ -f "${PROMETHEUS_CONFIG}" ]]; then
-            ok "Prometheus scrape config found: ${PROMETHEUS_CONFIG}"
-        else
-            info "No existing scrape config found (VictoriaMetrics/Prometheus). Metrics endpoints will still be live."
-        fi
-
-        if $COCKPIT_EXISTS || $VM_EXISTS; then
-            ok "Host monitoring active (Cockpit Web Console) — no node_exporter needed."
-        fi
+    if $SETUP_MON && $COCKPIT_EXISTS; then
+        ok "Host monitoring active (Cockpit Web Console) — no node_exporter needed."
     fi
 
     check_dependencies
@@ -515,7 +470,8 @@ configure_daemon() {
 EOF
 
     systemctl restart docker
-    sleep 3
+    local _retries=0
+    until docker info &>/dev/null || (( ++_retries > 10 )); do sleep 1; done
 
     ok "daemon.json written with:"
     info "  log rotation: 20MB × 5 files per container"
@@ -706,13 +662,9 @@ deploy_cadvisor() {
     section_end
 }
 
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  10 — LOKI + PROMTAIL — Docker log aggregation
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
 integrate_cockpit_docker() {
-    $SETUP_MON || { section "09" "Cockpit Container Integration"; warn "Skipped (--no-mon)."; section_end; return; }
-    section "09" "Cockpit Container Integration"
+    $SETUP_MON || { section "10" "Cockpit Container Integration"; warn "Skipped (--no-mon)."; section_end; return; }
+    section "10" "Cockpit Container Integration"
 
     if $COCKPIT_EXISTS; then
         info "Installing cockpit-podman for container visibility in Cockpit..."
@@ -726,85 +678,8 @@ integrate_cockpit_docker() {
     section_end
 }
 
-patch_monitoring_scrapes() {
-    $SETUP_MON || { section "11" "Monitoring Scrape Configuration"; warn "Skipped (--no-mon)."; section_end; return; }
-    section "11" "Monitoring Scrape Configuration"
-
-    local patched=false
-
-    # 1. Patch VictoriaMetrics if present
-    if [[ -f "$VICTORIAMETRICS_CONFIG" ]]; then
-        info "Configuring VictoriaMetrics to scrape Docker metrics..."
-        cp "${VICTORIAMETRICS_CONFIG}" "${VICTORIAMETRICS_CONFIG}.bak.$(date +%s)"
-
-        if ! grep -q "job_name: 'docker'" "$VICTORIAMETRICS_CONFIG" && ! grep -q "job_name: 'docker_engine'" "$VICTORIAMETRICS_CONFIG"; then
-            cat >> "$VICTORIAMETRICS_CONFIG" <<'VMCFG'
-
-  - job_name: 'docker_engine'
-    scrape_interval: 30s
-    static_configs:
-      - targets: ['127.0.0.1:9323']
-        labels:
-          instance: 'docker_engine'
-VMCFG
-        fi
-
-        if $SETUP_CADVISOR && ! grep -q "job_name: 'cadvisor'" "$VICTORIAMETRICS_CONFIG"; then
-            cat >> "$VICTORIAMETRICS_CONFIG" <<'VMCFG'
-
-  - job_name: 'cadvisor'
-    scrape_interval: 30s
-    static_configs:
-      - targets: ['127.0.0.1:8080']
-        labels:
-          instance: 'cadvisor'
-VMCFG
-        fi
-
-        if systemctl is-active --quiet victoriametrics 2>/dev/null; then
-            systemctl reload victoriametrics 2>/dev/null || systemctl restart victoriametrics 2>/dev/null || true
-        fi
-        if $SETUP_CADVISOR; then
-            ok "VictoriaMetrics configured to scrape docker_engine (:9323) and cadvisor (:8080)."
-        else
-            ok "VictoriaMetrics configured to scrape native docker_engine (:9323, 30s interval)."
-        fi
-        patched=true
-    fi
-
-    # 2. Legacy Prometheus patch fallback
-    if [[ -f "$PROMETHEUS_CONFIG" ]]; then
-        if ! grep -q "job_name: 'docker_engine'" "$PROMETHEUS_CONFIG"; then
-            info "Patching legacy Prometheus scrape config..."
-            cat >> "$PROMETHEUS_CONFIG" <<'PROMCFG'
-
-  - job_name: 'docker_engine'
-    scrape_interval: 15s
-    static_configs:
-      - targets: ['127.0.0.1:9323']
-
-  - job_name: 'cadvisor'
-    scrape_interval: 15s
-    static_configs:
-      - targets: ['127.0.0.1:8080']
-PROMCFG
-            if systemctl is-active --quiet prometheus 2>/dev/null; then
-                systemctl reload prometheus 2>/dev/null || systemctl restart prometheus 2>/dev/null || true
-            fi
-            ok "Prometheus scrape configuration patched."
-            patched=true
-        fi
-    fi
-
-    if ! $patched; then
-        info "No time-series database found. Docker daemon metrics remain available on 127.0.0.1:${DOCKER_METRICS_PORT}."
-    fi
-
-    section_end
-}
-
 verify_all() {
-    section "12" "Smoke Test + Verification"
+    section "11" "Smoke Test + Verification"
 
     # Docker hello-world
     info "Running Docker smoke test (hello-world container)..."
@@ -859,10 +734,6 @@ verify_all() {
     if $COCKPIT_EXISTS; then
         _chk_svc "cockpit.socket"   "Cockpit Console"
     fi
-    if $VM_EXISTS; then
-        _chk_svc "victoriametrics"  "VictoriaMetrics"
-        _chk_ep  "VMUI Ready"       "${VICTORIAMETRICS_URL}/health"                   "."
-    fi
 
     echo ""
     echo -e "  ${BLU}${BOLD}Ecosystem Tools${R}"
@@ -901,9 +772,6 @@ print_summary() {
     if $SETUP_CADVISOR; then
         _row "cAdvisor"     "Container CPU/RAM/net/disk -> :${CADVISOR_PORT}"
     fi
-    if $VM_EXISTS; then
-        _row "VictoriaMetrics" "Time-series metrics & VMUI -> http://localhost:8428/vmui"
-    fi
 
     _sep
     _hdr "Access Management & Metrics (SSH Tunnels)"
@@ -912,12 +780,6 @@ print_summary() {
         "Cockpit GUI:         ssh -L 9090:127.0.0.1:9090 ${DEPLOY_USER}@<server-ip>"
     printf "  ${BLU}${BOLD}║${R}  ${WHT}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
         "                     https://localhost:9090  (Login as ${DEPLOY_USER})"
-    if $VM_EXISTS; then
-        printf "  ${BLU}${BOLD}║${R}  ${GRN}${BOLD}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
-            "VictoriaMetrics VMUI: ssh -L 8428:localhost:8428 ${DEPLOY_USER}@<server-ip>"
-        printf "  ${BLU}${BOLD}║${R}  ${WHT}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
-            "                     http://localhost:8428/vmui"
-    fi
 
     _sep
     _hdr "Docker Quick Reference"
@@ -962,11 +824,10 @@ main() {
     configure_daemon            # 06 — daemon.json: BuildKit + log rotation + metrics
     add_user_to_docker_group    # 07 — usermod -aG docker $DEPLOY_USER
     install_ecosystem_tools     # 08 — ctop, lazydocker, docker scout, bash-completion
-    integrate_cockpit_docker    # 09 — Cockpit container management integration
-    deploy_cadvisor             # 10 — cAdvisor container (127.0.0.1:8080)
-    patch_monitoring_scrapes    # 11 — patch VictoriaMetrics / Prometheus scrape configs
-    verify_all                  # 12 — smoke test + endpoint checks
-    print_summary               # 13 — full summary + quick reference
+    deploy_cadvisor             # 09 — cAdvisor container (127.0.0.1:8080)
+    integrate_cockpit_docker    # 10 — Cockpit container management integration
+    verify_all                  # 11 — smoke test + endpoint checks
+    print_summary               # 12 — full summary + quick reference
 
     _log INFO "=== docker.sh complete. User=${DEPLOY_USER} ==="
 }

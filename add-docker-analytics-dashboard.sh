@@ -419,7 +419,7 @@ echo ""
 echo "Restarting Grafana to pick up the new dashboards..."
 
 # Restart Grafana to load the new dashboard provisioning
-systemctl restart grafana-server 2>/dev/null || sudo systemctl restart grafana-server
+systemctl restart grafana-server
 
 sleep 3
 
