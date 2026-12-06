@@ -136,14 +136,14 @@ exit                          # step 3 — leave root, back to mojahid
 
 The deploy user has full root access when needed, plus passwordless shortcuts for the most common operations.
 
-> **Which password does `sudo` ask for?** By default sudo asks for the calling user's password, but this provisioning config changes that behavior for the deploy user: `sudo` will require the **root account's password** for authentication (except for commands explicitly listed as `NOPASSWD`, such as `apt` and certain `systemctl` operations).
+> **Which password does `sudo` ask for?** By default sudo asks for the calling user's password, but this provisioning config changes that behavior for the deploy user: `sudo` will require the **root account's password** for authentication (except for `pm2-<user>` systemd service commands explicitly listed as `NOPASSWD`).
 
 | Operation | Password needed? |
 |---|---|
 | `sudo -i` — become root | ✅ Yes |
 | `sudo su -` — switch to root | ✅ Yes |
 | Any general `sudo` command | ✅ Yes |
-| `sudo apt install <package>` | ❌ No |
+| `sudo apt install <package>` | ✅ Yes |
 | `sudo systemctl reload nginx` | ❌ No |
 | `sudo systemctl restart nginx` | ❌ No |
 | `sudo systemctl restart pm2-<user>` | ❌ No |
@@ -476,7 +476,13 @@ All rotated logs are compressed. PM2 is signalled to reopen its log files after 
 
 ---
 
-### 14. Hardened Shell Profile
+### 14. Automatic Security Updates
+
+On `apt`-based systems (Ubuntu/Debian), `unattended-upgrades` is installed and enabled via `/etc/apt/apt.conf.d/20auto-upgrades` to automatically apply daily security updates and weekly autoclean.
+
+---
+
+### 15. Hardened Shell Profile
 
 Every login session is configured with sane, secure defaults written to `~/.deploy_env` and sourced from `~/.bashrc`.
 

@@ -8,7 +8,7 @@
 # ║  01. Preflight — root check, OS detection, SSH key validation                ║
 # ║  02. Creates deploy user with password + SSH key access                      ║
 # ║  03. SSH — password + key login; direct root SSH blocked                     ║
-# ║  04. Sudo — full root + targeted NOPASSWD (pm2, apt)                        ║
+# ║  04. Sudo — full root + targeted NOPASSWD (pm2)                             ║
 # ║  05. Shell profile — aliases, NVM, PM2 auto-complete                        ║
 # ║  06. Git — install and configure                                             ║
 # ║  07. NVM + Node.js installation                                              ║
@@ -20,6 +20,7 @@
 # ║  11. fail2ban — brute force SSH protection                                   ║
 # ║  12. UFW firewall                                                            ║
 # ║  13. Log rotation (PM2 logs)                                                 ║
+# ║  14. Automatic security updates (unattended-upgrades)                        ║
 # ║                                                                              ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
@@ -99,7 +100,7 @@ die()   { echo -e "\n  ${CROSS}  ${RED}${BOLD}FATAL: $*${R}\n" >&2; _log ERROR "
 
 section()     {
     echo ""
-    echo -e "  ${PRP}${BOLD}┌─[ ${CYN}Step $1 of 13${PRP} ]──${WHT} $2 ${PRP}${R}"
+    echo -e "  ${PRP}${BOLD}┌─[ ${CYN}Step $1 of 14${PRP} ]──${WHT} $2 ${PRP}${R}"
     echo -e "  ${PRP}${DIM}│${R}"
 }
 section_end() { echo -e "  ${PRP}${DIM}└${HR:0:60}${R}"; echo ""; }
@@ -905,7 +906,7 @@ setup_ssh() {
 #  04 — SUDO
 #
 #  sudo -i / sudo su      → WITH sudo password  (root access)
-#  pm2, apt        → NO sudo password
+#  pm2             → NO sudo password
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 setup_sudo() {
@@ -935,10 +936,6 @@ $USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl restart pm2-$USERNAME
 $USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl status pm2-$USERNAME
 $USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl enable pm2-$USERNAME
 
-# ── apt — no password needed ──────────────────────────────────────────
-$USERNAME ALL=(ALL) NOPASSWD: /usr/bin/apt-get
-$USERNAME ALL=(ALL) NOPASSWD: /usr/bin/apt
-
 SUDOERS
         chmod 440 "$f"
         visudo -cf "$f" &>/dev/null || { rm -f "$f"; die "Sudoers syntax error."; }
@@ -946,7 +943,6 @@ SUDOERS
     ok "Sudoers written."
     ok "Full root:                 sudo -i  or  sudo su -        (root password required)"
     ok "pm2 service:               sudo systemctl restart pm2-$USERNAME  (NO password)"
-    ok "apt install:               sudo apt install <pkg>         (NO password)"
 
     section_end
 }
@@ -2452,6 +2448,37 @@ LOGROTATE
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  14 — AUTOMATIC SECURITY UPDATES
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+setup_unattended_upgrades() {
+    section "14" "Automatic Security Updates"
+
+    if [[ "$PKG_MGR" != "apt" ]]; then
+        warn "unattended-upgrades is only supported on apt-based systems (skipped)."
+        section_end
+        return
+    fi
+
+    if ! dpkg -s unattended-upgrades &>/dev/null; then
+        info "Installing unattended-upgrades..."
+        _pkg_install unattended-upgrades
+    fi
+
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'AUTOUPG'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+AUTOUPG
+    chmod 644 /etc/apt/apt.conf.d/20auto-upgrades
+
+    systemctl enable --now unattended-upgrades 2>/dev/null || true
+    ok "unattended-upgrades enabled (daily security updates + weekly autoclean)."
+
+    section_end
+}
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  SERVER METADATA — shared canonical state for docker.sh and nginx.sh
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -2476,7 +2503,7 @@ EOF
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  14 — SUMMARY
+#  15 — SUMMARY
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 print_summary() {
@@ -2502,6 +2529,7 @@ print_summary() {
     _row "SSH Access"     "Password + SSH Key  (both supported)"
     _row "Root Access"    "sudo -i  (direct root SSH disabled)"
     _row "Monitoring"     "Cockpit GUI :9090  (0 MB idle RAM)"
+    _row "Auto Updates"   "unattended-upgrades (daily security patches)"
 
     _sep
     if [[ -n "$PASSWORD" && "$PASSWORD" != "__KEEP__" ]]; then
@@ -2614,8 +2642,9 @@ main() {
     setup_fail2ban      # 11
     setup_firewall      # 12
     setup_logrotate     # 13
+    setup_unattended_upgrades # 14
     write_server_metadata # Saves canonical server config to /etc/production-server.conf
-    print_summary       # 14
+    print_summary       # 15
 
     _log INFO "=== Provisioning complete. User=$USERNAME ==="
 }
