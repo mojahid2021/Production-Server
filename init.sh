@@ -1242,11 +1242,10 @@ install_pm2() {
 #  09 — MONITORING (Cockpit Web Console + Node.js PM2 GUI — 0 MB Idle RAM)
 #
 #  Pure Zero-Idle-RAM Architecture:
-#    A. Decommission Legacy & Redundant — purges Prometheus, Grafana, Loki, ClickHouse, node_exporter, VictoriaMetrics
-#    B. Compact journald          — caps disk storage to 150MB, RAM buffer to 30MB
-#    C. Cockpit Web Console       — web-based system management & logs (port 9090, 0 MB idle)
-#    D. PM2 Admin Bridge & GUI    — native Cockpit extension for PM2 Node.js apps (0 MB idle)
-#    E. Health checks & CLI       — server_status CLI overview & mon_tunnel
+#    A. Compact journald          — caps disk storage to 150MB, RAM buffer to 30MB
+#    B. Cockpit Web Console       — web-based system management & logs (port 9090, 0 MB idle)
+#    C. PM2 Admin Bridge & GUI    — native Cockpit extension for PM2 Node.js apps (0 MB idle)
+#    D. Health checks & CLI       — server_status CLI overview & mon_tunnel
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 setup_monitoring() {
@@ -1254,29 +1253,7 @@ setup_monitoring() {
 
     section "09" "Monitoring — Cockpit Web Console + Node.js PM2 GUI (0 MB Idle RAM)"
 
-    # ── A. Decommission Legacy & Redundant Monitoring Services ────────────────
-    local legacy_services=("grafana-server" "prometheus" "loki" "promtail" "clickhouse-server" "node_exporter" "victoriametrics")
-    local legacy_found=false
-    for svc in "${legacy_services[@]}"; do
-        if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
-            info "Stopping legacy/redundant monitoring service: $svc..."
-            systemctl disable --now "$svc" 2>/dev/null || true
-            legacy_found=true
-        fi
-    done
-    # Remove obsolete systemd units, binaries, and cron scripts
-    rm -f /etc/systemd/system/prometheus.service /etc/systemd/system/loki.service /etc/systemd/system/promtail.service /etc/systemd/system/node_exporter.service /etc/systemd/system/victoriametrics.service
-    rm -f /usr/local/bin/node_exporter /usr/local/bin/victoria-metrics /tmp/victoria-metrics.tar.gz
-    rm -f /etc/cron.d/pm2-clickhouse /usr/local/bin/pm2-logs-to-clickhouse.sh
-    # Reclaim disk space from legacy databases if present
-    rm -rf /var/lib/prometheus /var/lib/loki /etc/prometheus /etc/loki /etc/promtail /etc/grafana /var/lib/victoria-metrics /etc/victoriametrics 2>/dev/null || true
-    if id victoriametrics &>/dev/null; then userdel victoriametrics 2>/dev/null || true; fi
-    if $legacy_found; then
-        systemctl daemon-reload
-        ok "Legacy & redundant services decommissioned (reclaimed ~1.6GB+ RAM)."
-    fi
-
-    # ── B. Compact systemd-journald — cap RAM buffer & disk storage ──────────
+    # ── A. Compact systemd-journald — cap RAM buffer & disk storage ──────────
     info "Configuring compact systemd-journald (150MB disk cap, 30MB RAM buffer)..."
     mkdir -p /etc/systemd/journald.conf.d
     cat > /etc/systemd/journald.conf.d/00-compact.conf <<'JOURNALDCONF'
@@ -1291,7 +1268,7 @@ JOURNALDCONF
     systemctl restart systemd-journald 2>/dev/null || true
     ok "systemd-journald tuned: compressed, 150MB disk limit, 30MB RAM cap."
 
-    # ── C. Cockpit — Web-based System Management & Real-time Monitoring ───────
+    # ── B. Cockpit — Web-based System Management & Real-time Monitoring ───────
     info "Installing Cockpit web console (ultra-lean profile: core system & logs only)..."
     DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -1371,7 +1348,7 @@ COCKPITSOCK
     systemctl enable --now cockpit.socket 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
     ok "Cockpit web console enabled on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
 
-    # ── D. PM2 Bridge & Native Cockpit Extension (Node.js & PM2 GUI) ─────────
+    # ── C. PM2 Bridge & Native Cockpit Extension (Node.js & PM2 GUI) ─────────
     info "Installing Cockpit Node.js (PM2) GUI extension..."
 
     # 1. System-wide CLI bridge between Cockpit and PM2
@@ -1963,13 +1940,12 @@ MONTUNNEL
     chmod 755 /usr/local/bin/mon_tunnel
     ok "SSH tunnel helper installed → /usr/local/bin/mon_tunnel (or alias 'tunnel')"
 
-    # ── E. PM2 auto-logging & system logrotate ────────────────────────────────
+    # ── D. PM2 auto-logging & system logrotate ────────────────────────────────
     if $INSTALL_PM2; then
-        # 1. Clean up pm2-logrotate and pm2-prometheus-exporter (saves ~55MB RAM)
+        # 1. Clean up pm2-logrotate if present
         su - "$USERNAME" -c "
             export NVM_DIR=\"\$HOME/.nvm\"; source \"\$NVM_DIR/nvm.sh\"
             pm2 uninstall pm2-logrotate 2>/dev/null || true
-            pm2 uninstall pm2-prometheus-exporter 2>/dev/null || true
             pm2 save 2>/dev/null || true
         " 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
 
@@ -2085,7 +2061,7 @@ ECOSYSTEMTEMPLATE
         ok "PM2 ecosystem.config.js template created → ~/.pm2/ecosystem.template.js"
     fi
 
-    # ── F. Health Check — Verify Cockpit socket is active ─────────────────────
+    # ── E. Health Check — Verify Cockpit socket is active ─────────────────────
     info "Performing monitoring stack health checks..."
     if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
         ok "✓ Cockpit socket active (127.0.0.1:9090, 0 MB idle memory)"
@@ -2093,7 +2069,7 @@ ECOSYSTEMTEMPLATE
         warn "✗ Cockpit socket inactive — start with: systemctl start cockpit.socket"
     fi
 
-    # ── G. server_status — quick CLI overview script ──────────────────────────
+    # ── F. server_status — quick CLI overview script ──────────────────────────
     local deploy_user="$USERNAME"
     cat > "$STATUS_SCRIPT" <<STATUSSCRIPT
 #!/usr/bin/env bash
