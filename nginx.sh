@@ -36,6 +36,7 @@ set -euo pipefail
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 readonly SCRIPT_VERSION="4.0.0"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly LOG_FILE="/var/log/nginx_provision.log"
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -665,9 +666,7 @@ collect_misc() {
     FEAT_AUTH=true
     AUTH_USER=$(ask_input "Username" "admin")
   fi
-  local err_default="y"
-  [[ "${SITE_TYPE:-}" == "proxy" ]] && err_default="n"
-  ask_yes_no "Configure custom error pages (502/503/504 for proxy, 400-50x for static/PHP)?" "$err_default" && FEAT_ERROR_PAGES=true || true
+  ask_yes_no "Enable custom server error page (50x — hides default Nginx error pages)?" "y" && FEAT_ERROR_PAGES=true || true
 }
 
 # ─── STEP 7 — File upload ─────────────────────────────────────────────────────
@@ -888,31 +887,192 @@ PHPF
 
 ensure_error_pages() {
   local err_dir="/var/www/html"
+  local tpl_file="${SCRIPT_DIR}/templates/error-pages/50x.html"
+  local f="${err_dir}/50x.html"
   mkdir -p "$err_dir"
-  local -A err_titles=(
-    [400]="400 Bad Request"
-    [403]="403 Forbidden"
-    [404]="404 Not Found"
-    [429]="429 Too Many Requests"
-    [50x]="500 Server Error"
-  )
-  local code
-  for code in "${!err_titles[@]}"; do
-    local f="${err_dir}/${code}.html"
-    if [[ ! -f "$f" ]]; then
-      cat > "$f" <<EHTML
+
+  if [[ ! -f "$f" ]]; then
+    if [[ -f "$tpl_file" ]]; then
+      cp "$tpl_file" "$f"
+    else
+      cat > "$f" <<'EHTML'
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><title>${err_titles[$code]}</title>
-<style>body{font-family:sans-serif;text-align:center;padding:60px;background:#f8f9fa;color:#333;}</style>
-</head><body><h1>${err_titles[$code]}</h1></body></html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Service Unavailable</title>
+  <style>
+    :root { --bg: #070a10; --grid: rgba(255,255,255,0.026); --line: rgba(255,255,255,0.09); --pill-bg: rgba(255,255,255,0.035); --text: #f8fafc; --muted: #94a3b8; --subtle: #64748b; --accent: #f43f5e; --ok: #10b981; --glow-1: rgba(244,63,94,0.18); --glow-2: rgba(99,102,241,0.10); }
+    @media (prefers-color-scheme: light) { :root { --bg: #f8fafc; --grid: rgba(15,23,42,0.035); --line: rgba(15,23,42,0.09); --pill-bg: rgba(15,23,42,0.035); --text: #09090b; --muted: #52525b; --subtle: #94a3b8; --accent: #e11d48; --ok: #059669; --glow-1: rgba(225,29,72,0.12); --glow-2: rgba(99,102,241,0.08); } }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { position: relative; overflow: hidden; min-height: 100vh; display: grid; grid-template-rows: 1fr auto; justify-items: center; align-items: center; padding: 32px 24px 22px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif; background-color: var(--bg); background-image: linear-gradient(to right, var(--grid) 1px, transparent 1px), linear-gradient(to bottom, var(--grid) 1px, transparent 1px); background-size: 48px 48px; color: var(--text); -webkit-font-smoothing: antialiased; }
+    body::before { content: ""; position: fixed; inset: -10%; background: radial-gradient(560px circle at 46% 28%, var(--glow-1), transparent 70%), radial-gradient(520px circle at 58% 42%, var(--glow-2), transparent 70%); pointer-events: none; animation: auroraShift 10s ease-in-out infinite; }
+    main { position: relative; z-index: 1; width: 100%; max-width: 560px; text-align: center; }
+    .status { display: inline-flex; align-items: center; gap: 9px; padding: 6px 14px; border-radius: 999px; background: var(--pill-bg); border: 1px solid var(--line); font-size: 11.5px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); margin-bottom: 22px; backdrop-filter: blur(8px); animation: fadeUp 0.5s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: statusBlink 2.6s ease-in-out infinite; }
+    .code { font-size: clamp(88px, 19vw, 140px); font-weight: 800; line-height: 0.92; letter-spacing: -0.055em; background: linear-gradient(180deg, var(--text) 32%, var(--subtle) 128%); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 12px 32px var(--glow-1)); margin-bottom: 18px; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both; }
+    h1 { font-size: clamp(22px, 4vw, 28px); font-weight: 650; letter-spacing: -0.025em; margin-bottom: 12px; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.12s both; }
+    p { max-width: 44ch; margin: 0 auto 28px; font-size: 15px; line-height: 1.68; color: var(--muted); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both; }
+    .telemetry { display: inline-flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; padding: 8px 16px; border-radius: 999px; background: var(--pill-bg); border: 1px solid var(--line); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--muted); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.24s both; }
+    .t-item { display: inline-flex; align-items: center; gap: 7px; }
+    .t-dot { width: 6px; height: 6px; border-radius: 50%; }
+    .t-dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .t-dot.err { background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: statusBlink 2.6s ease-in-out infinite; }
+    .t-sep { color: var(--line); }
+    .divider { width: 180px; height: 1px; margin: 28px auto 0; background: linear-gradient(90deg, transparent, var(--line), transparent); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.28s both; }
+    footer { position: relative; z-index: 1; padding-top: 16px; font-size: 12px; color: var(--subtle); letter-spacing: 0.03em; text-align: center; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.32s both; }
+    .brand { color: var(--muted); font-weight: 600; }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes statusBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }
+    @keyframes auroraShift { 0%, 100% { transform: translate3d(0,0,0) scale(1); opacity: 0.9; } 50% { transform: translate3d(0,-10px,0) scale(1.04); opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="status"><span class="dot"></span>Service Unavailable</div>
+    <div class="code"><!--# echo var="status" default="5xx" --></div>
+    <h1>Upstream Service Unavailable</h1>
+    <p>The server is reachable, but the upstream application is currently restarting, under maintenance, or not yet configured.</p>
+    <div class="telemetry">
+      <span class="t-item"><span class="t-dot ok"></span>Edge: Online</span>
+      <span class="t-sep">|</span>
+      <span class="t-item"><span class="t-dot err"></span>Upstream: HTTP <!--# echo var="status" default="5xx" --></span>
+    </div>
+    <div class="divider"></div>
+  </main>
+  <footer>Maintained by <span class="brand">LuneCode</span></footer>
+</body>
+</html>
 EHTML
-      chown "${NGINX_USER}:${NGINX_GROUP}" "$f" 2>/dev/null || true
     fi
-  done
+    chown "${NGINX_USER}:${NGINX_GROUP}" "$f" 2>/dev/null || true
+    chmod 644 "$f"
+  fi
+}
+
+ensure_default_page() {
+  local def_dir="/var/www/html"
+  local tpl_file="${SCRIPT_DIR}/templates/default.html"
+  local f="${def_dir}/index.html"
+  mkdir -p "$def_dir"
+
+  if [[ -f "$tpl_file" ]]; then
+    cp "$tpl_file" "$f"
+  elif [[ ! -f "$f" ]] || grep -q "Welcome to nginx" "$f" 2>/dev/null; then
+    cat > "$f" <<'DHTML'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Server Ready</title>
+  <style>
+    :root { --bg: #070a10; --grid: rgba(255,255,255,0.026); --line: rgba(255,255,255,0.09); --pill-bg: rgba(255,255,255,0.035); --text: #f8fafc; --muted: #94a3b8; --subtle: #64748b; --accent: #10b981; --glow-1: rgba(16,185,129,0.16); --glow-2: rgba(59,130,246,0.10); }
+    @media (prefers-color-scheme: light) { :root { --bg: #f8fafc; --grid: rgba(15,23,42,0.035); --line: rgba(15,23,42,0.09); --pill-bg: rgba(15,23,42,0.035); --text: #09090b; --muted: #52525b; --subtle: #94a3b8; --accent: #059669; --glow-1: rgba(5,150,105,0.12); --glow-2: rgba(59,130,246,0.08); } }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body { position: relative; overflow: hidden; min-height: 100vh; display: grid; grid-template-rows: 1fr auto; justify-items: center; align-items: center; padding: 32px 24px 22px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif; background-color: var(--bg); background-image: linear-gradient(to right, var(--grid) 1px, transparent 1px), linear-gradient(to bottom, var(--grid) 1px, transparent 1px); background-size: 48px 48px; color: var(--text); -webkit-font-smoothing: antialiased; }
+    body::before { content: ""; position: fixed; inset: -10%; background: radial-gradient(560px circle at 46% 28%, var(--glow-1), transparent 70%), radial-gradient(520px circle at 58% 42%, var(--glow-2), transparent 70%); pointer-events: none; animation: auroraShift 10s ease-in-out infinite; }
+    main { position: relative; z-index: 1; width: 100%; max-width: 560px; text-align: center; }
+    .status { display: inline-flex; align-items: center; gap: 9px; padding: 6px 14px; border-radius: 999px; background: var(--pill-bg); border: 1px solid var(--line); font-size: 11.5px; font-weight: 600; letter-spacing: 0.12em; text-transform: uppercase; color: var(--accent); margin-bottom: 22px; backdrop-filter: blur(8px); animation: fadeUp 0.5s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); animation: statusBlink 2.6s ease-in-out infinite; }
+    .title-display { font-size: clamp(58px, 14vw, 94px); font-weight: 800; line-height: 0.96; letter-spacing: -0.05em; background: linear-gradient(180deg, var(--text) 32%, var(--subtle) 128%); -webkit-background-clip: text; background-clip: text; color: transparent; filter: drop-shadow(0 12px 32px var(--glow-1)); margin-bottom: 18px; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.06s both; }
+    h1 { font-size: clamp(20px, 3.8vw, 25px); font-weight: 650; letter-spacing: -0.025em; margin-bottom: 12px; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.12s both; }
+    p { max-width: 44ch; margin: 0 auto 28px; font-size: 15px; line-height: 1.68; color: var(--muted); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.18s both; }
+    .telemetry { display: inline-flex; align-items: center; justify-content: center; gap: 14px; flex-wrap: wrap; padding: 8px 16px; border-radius: 999px; background: var(--pill-bg); border: 1px solid var(--line); font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; color: var(--muted); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.24s both; }
+    .t-item { display: inline-flex; align-items: center; gap: 7px; }
+    .t-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px var(--accent); animation: statusBlink 2.6s ease-in-out infinite; }
+    .t-sep { color: var(--line); }
+    .divider { width: 180px; height: 1px; margin: 28px auto 0; background: linear-gradient(90deg, transparent, var(--line), transparent); animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.28s both; }
+    footer { position: relative; z-index: 1; padding-top: 16px; font-size: 12px; color: var(--subtle); letter-spacing: 0.03em; text-align: center; animation: fadeUp 0.55s cubic-bezier(0.22, 1, 0.36, 1) 0.32s both; }
+    .brand { color: var(--muted); font-weight: 600; }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes statusBlink { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }
+    @keyframes auroraShift { 0%, 100% { transform: translate3d(0,0,0) scale(1); opacity: 0.9; } 50% { transform: translate3d(0,-10px,0) scale(1.04); opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="status"><span class="dot"></span>Server Online</div>
+    <div class="title-display">Ready</div>
+    <h1>No Site Configured</h1>
+    <p>This server is online and reachable, but no domain is currently configured for this address.</p>
+    <div class="telemetry">
+      <span class="t-item"><span class="t-dot"></span>Edge: Online</span>
+      <span class="t-sep">|</span>
+      <span class="t-item"><span class="t-dot"></span>Host: Default</span>
+    </div>
+    <div class="divider"></div>
+  </main>
+  <footer>Maintained by <span class="brand">LuneCode</span></footer>
+</body>
+</html>
+DHTML
+  fi
+  chown "${NGINX_USER}:${NGINX_GROUP}" "$f" 2>/dev/null || true
+  chmod 644 "$f"
+  rm -f "${def_dir}/index.nginx-debian.html" 2>/dev/null || true
+
+  local def_conf=""
+  if uses_sites_enabled; then
+    def_conf="/etc/nginx/sites-available/000-default.conf"
+    cat > "$def_conf" <<'DEFC'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    server_tokens off;
+    autoindex off;
+    root /var/www/html;
+    index index.html;
+
+    location ~ /\. { deny all; return 404; }
+    location = / {
+        try_files /index.html =404;
+    }
+    location / {
+        return 404;
+    }
+}
+DEFC
+    rm -f /etc/nginx/sites-enabled/default
+    ln -sf "$def_conf" /etc/nginx/sites-enabled/000-default.conf
+  else
+    rm -f /etc/nginx/conf.d/default.conf 2>/dev/null || true
+    def_conf="/etc/nginx/conf.d/000-default.conf"
+    cat > "$def_conf" <<'DEFC'
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name _;
+    server_tokens off;
+    autoindex off;
+    root /var/www/html;
+    index index.html;
+
+    location ~ /\. { deny all; return 404; }
+    location = / {
+        try_files /index.html =404;
+    }
+    location / {
+        return 404;
+    }
+}
+DEFC
+  fi
 }
 
 ensure_global_http_snippets() {
   mkdir -p /etc/nginx/conf.d
+
+  if ! grep -rqE '^[[:space:]]*autoindex[[:space:]]+off;' /etc/nginx/nginx.conf /etc/nginx/conf.d/ 2>/dev/null; then
+    cat > /etc/nginx/conf.d/00-security.conf <<'SECC'
+# Disable directory listing globally across all server blocks
+autoindex off;
+SECC
+  fi
 
   if [[ "$FEAT_GZIP" == "true" ]] && \
      ! grep -rqE '^[[:space:]]*gzip[[:space:]]+on;' /etc/nginx/nginx.conf /etc/nginx/conf.d/ 2>/dev/null; then
@@ -1064,6 +1224,8 @@ ACME80
     fi
     echo ""
     echo "    server_name ${server_name};"
+    echo "    autoindex off;"
+    echo "    disable_symlinks if_not_owner;"
     [[ -n "${ROOT_DIR:-}" ]] && echo "    root  ${ROOT_DIR};"
     [[ "$FEAT_HIDE_VERSION" == "true" ]] && echo "    server_tokens off;"
     [[ "$FEAT_BUFFER_LIMITS" == "true" ]] && cat <<'BUF'
@@ -1161,15 +1323,13 @@ AUTH
 
     proxy_intercept_errors on;
     error_page 502 503 504 /50x.html;
-    location = /50x.html { root /var/www/html; internal; }
+    location = /50x.html { root /var/www/html; ssi on; internal; }
 ERRPP
       else
         cat <<'ERRP'
 
-    error_page 400 /400.html; error_page 403 /403.html;
-    error_page 404 /404.html; error_page 429 /429.html;
     error_page 500 502 503 504 /50x.html;
-    location ~ ^/(400|403|404|429|50x)\.html$ { root /var/www/html; internal; }
+    location = /50x.html { root /var/www/html; ssi on; internal; }
 ERRP
       fi
     fi
@@ -1221,7 +1381,7 @@ SENS
           emit_php_fastcgi "        "
           ;;
         static)
-          echo '        try_files $uri $uri/ =404;'
+          echo '        try_files $uri $uri/index.html =404;'
           ;;
       esac
       echo "    }"
@@ -1244,8 +1404,8 @@ SENS
       echo "        location ~* \.(php|php[3-9]|phtml|pl|py|jsp|asp|sh|cgi)\$ { deny all; return 403; }"
       [[ -n "$UPLOAD_ALLOWED_TYPES" ]] && {
         echo "        location ~* \.(${UPLOAD_ALLOWED_TYPES})\$ { try_files \$uri =404; }"
-        echo "        deny all;"
       }
+      echo "        return 404;"
       echo "    }"
     fi
 
@@ -1275,7 +1435,7 @@ SENS
         echo "    location ~ /\.ht { deny all; }"
         ;;
       static)
-        printf '    location / { try_files $uri $uri/ =404; }\n' ;;
+        printf '    location / { try_files $uri $uri/index.html =404; }\n' ;;
     esac
 
     echo "}"
@@ -1286,6 +1446,8 @@ SENS
 
 # ─── Enable site ──────────────────────────────────────────────────────────────
 enable_site() {
+  ensure_default_page
+
   if uses_sites_enabled; then
     local link="/etc/nginx/sites-enabled/${DOMAIN}.conf"
     [[ -L "$link" ]] && rm "$link"
