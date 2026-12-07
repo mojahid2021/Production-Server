@@ -47,7 +47,7 @@ init.sh installed:               docker.sh adds:
 
 | Component | Installed By | Path / Port | Role |
 |---|---|---|---|
-| Ubuntu 20.04 / 22.04 / 24.04 | — | — | Target OS |
+| Ubuntu 20.04+ / Debian 11+ | — | — | Target OS |
 | Cockpit | `init.sh` | `:9090` | Web Console & container GUI (0 MB idle) |
 | Deploy user | `init.sh` | `/home/<username>` | Added to `docker` group |
 
@@ -132,7 +132,7 @@ ssh -L 9090:127.0.0.1:9090 <username>@<server-ip>
 
 ```
 ┌────────────────────────────────────────────────────────────────────┐
-│                         Your Ubuntu Server                         │
+│                     Your Ubuntu / Debian Server                    │
 │                                                                    │
 │  ┌──── HOST & APPLICATION MANAGEMENT (Cockpit Web Console) ───┐   │
 │  │                                                             │   │

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║  init.sh  —  Node.js Production Server Provisioning  v8.0.0                 ║
-# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS                                           ║
+# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Debian 11 / 12 / 13                   ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
 # ║  WHAT THIS DOES                                                              ║
@@ -122,7 +122,7 @@ show_banner() {
     printf  "  ${PRP}${BOLD}║${R}  ${CYN}${BOLD}%-72s${R}  ${PRP}${BOLD}║${R}\n" \
             "init.sh  --  Node.js Production Server Provisioner  v${SCRIPT_VERSION}"
     printf  "  ${PRP}${BOLD}║${R}  ${GRY}%-72s${R}  ${PRP}${BOLD}║${R}\n" \
-            "Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Git · NVM · Node.js · PM2 · Cockpit"
+            "Ubuntu 20.04+ / Debian 11+  ·  Git · NVM · Node.js · PM2 · Cockpit"
     echo -e "${PRP}${BOLD}  ╠${HR2}╣${R}"
     printf  "  ${PRP}${BOLD}║${R}  ${GRN}%-14s${R}  ${GRY}%-56s${R}  ${PRP}${BOLD}║${R}\n" \
             "Interactive" "sudo ./init.sh"
@@ -588,7 +588,22 @@ preflight() {
     [[ $EUID -eq 0 ]] || die "Must run as root: sudo ./init.sh"
     ok "Running as root."
 
-    [[ -f /etc/os-release ]] && { source /etc/os-release; ok "OS: ${PRETTY_NAME:-Linux}"; }
+    if [[ -f /etc/os-release ]]; then
+        source /etc/os-release
+        OS_ID="${ID:-unknown}"
+        OS_VERSION_ID="${VERSION_ID:-}"
+        OS_CODENAME="${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "")}"
+        ok "OS: ${PRETTY_NAME:-Linux} (id=${OS_ID}, codename=${OS_CODENAME:-n/a})"
+        case "$OS_ID" in
+            ubuntu|debian)
+                ok "Detected supported distro: ${OS_ID}" ;;
+            *)
+                warn "Non-Ubuntu/Debian OS detected (${OS_ID}) — proceeding via package manager detection." ;;
+        esac
+    else
+        OS_ID="unknown"; OS_VERSION_ID=""; OS_CODENAME=""
+        warn "/etc/os-release not found — proceeding with generic Linux detection."
+    fi
 
     ok "Username: ${WHT}${BOLD}$USERNAME${R}"
 
@@ -622,6 +637,9 @@ _pkg_install() {
 
 check_dependencies() {
     info "Checking required tools and libraries..."
+
+    # Ensure sbin directories are in PATH (Debian 'su' may omit /usr/sbin and /sbin)
+    export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
     # ── Detect package manager ───────────────────────────────────────────────
     if   command -v apt-get &>/dev/null; then PKG_MGR="apt"
@@ -758,6 +776,16 @@ check_dependencies() {
             || warn "logrotate not available — log rotation will rely on PM2 module only."
     fi
 
+    # ── 11b. sudo (not pre-installed on minimal Debian systems) ───────────────
+    if command -v sudo &>/dev/null && command -v visudo &>/dev/null; then
+        ok "sudo — ok"
+    else
+        info "sudo not found — installing (required for deploy user privilege management)..."
+        _pkg_install sudo sudo sudo
+        command -v sudo &>/dev/null && ok "sudo installed." \
+            || die "Failed to install sudo. Install it manually and re-run."
+    fi
+
     # ── 12. fail2ban (SSH brute-force protection — step 11) ──────────────────
     if command -v fail2ban-server &>/dev/null; then
         ok "fail2ban — ok"
@@ -766,6 +794,9 @@ check_dependencies() {
         _pkg_install fail2ban fail2ban fail2ban
         command -v fail2ban-server &>/dev/null && ok "fail2ban installed." \
             || warn "fail2ban not available — SSH brute-force protection will be skipped."
+    fi
+    if [[ "$PKG_MGR" == "apt" ]] && ! dpkg -s python3-systemd &>/dev/null; then
+        _pkg_install python3-systemd || true
     fi
 
     # ── 13. ufw (firewall — step 12) ─────────────────────────────────────────
@@ -889,6 +920,20 @@ setup_ssh() {
             fi
         done
 
+        # On Debian 12+ / Ubuntu 22.04+, sshd_config.d/*.conf is included at the top
+        # of sshd_config (first-match-wins), so cloud-init snippets can override it.
+        if [[ -d /etc/ssh/sshd_config.d ]]; then
+            cat > /etc/ssh/sshd_config.d/00-init-hardening.conf <<'SSHDD'
+# Managed by init.sh — takes precedence over cloud-init snippets
+PasswordAuthentication yes
+PermitRootLogin no
+MaxAuthTries 4
+PermitEmptyPasswords no
+X11Forwarding no
+SSHDD
+            chmod 644 /etc/ssh/sshd_config.d/00-init-hardening.conf
+        fi
+
         systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
         ok "sshd: PasswordAuthentication=yes, PermitRootLogin=no, MaxAuthTries=4, X11Forwarding=no."
     fi
@@ -930,11 +975,11 @@ $USERNAME ALL=(ALL:ALL) ALL
 
 
 # ── PM2 service — no password needed ─────────────────────────────────
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl start pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl stop pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl restart pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl status pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl enable pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl start pm2-$USERNAME, /usr/bin/systemctl start pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl stop pm2-$USERNAME, /usr/bin/systemctl stop pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl restart pm2-$USERNAME, /usr/bin/systemctl restart pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl status pm2-$USERNAME, /usr/bin/systemctl status pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl enable pm2-$USERNAME, /usr/bin/systemctl enable pm2-$USERNAME
 
 SUDOERS
         chmod 440 "$f"
@@ -2326,11 +2371,16 @@ setup_fail2ban() {
         ok "fail2ban installed."
     fi
 
+    local f2b_source_line="backend  = systemd"
+    if [[ -f /var/log/auth.log ]]; then
+        f2b_source_line="logpath  = /var/log/auth.log"
+    fi
+
     cat > "/etc/fail2ban/jail.d/node-provision.conf" <<F2B
 [sshd]
 enabled  = true
 port     = ssh
-logpath  = /var/log/auth.log
+${f2b_source_line}
 maxretry = 5
 findtime = 600
 bantime  = 3600
@@ -2490,6 +2540,9 @@ DEPLOY_USER="${USERNAME}"
 DEPLOY_HOME="/home/${USERNAME}"
 NODE_VERSION="${NODE_VER}"
 PROVISION_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+OS_ID="${OS_ID:-unknown}"
+OS_VERSION_ID="${OS_VERSION_ID:-}"
+OS_CODENAME="${OS_CODENAME:-}"
 MONITORING="cockpit"
 COCKPIT_PORT="9090"
 DOCKER_METRICS_PORT="9323"

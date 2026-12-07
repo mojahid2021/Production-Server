@@ -1,8 +1,8 @@
 # Production-Server
 
-**One-command Ubuntu server provisioning for Node.js, Docker, and Nginx workloads.**
+**One-command Ubuntu & Debian server provisioning for Node.js, Docker, and Nginx workloads.**
 
-A curated collection of production-grade bash scripts that transform a blank Ubuntu 20.04/22.04/24.04 server into a fully configured, secure, observable hosting environment — in under 15 minutes, with zero manual configuration.
+A curated collection of production-grade bash scripts that transform a blank Ubuntu 20.04/22.04/24.04 or Debian 11/12/13 server into a fully configured, secure, observable hosting environment — in under 15 minutes, with zero manual configuration.
 
 ---
 
@@ -20,7 +20,7 @@ A curated collection of production-grade bash scripts that transform a blank Ubu
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                      Ubuntu Server                      │
+│                  Ubuntu / Debian Server                 │
 │                                                         │
 │  ┌──────────┐  ┌──────────┐  ┌──────────────────────┐  │
 │  │  init.sh  │  │ nginx.sh │  │      docker.sh       │  │
@@ -199,7 +199,7 @@ pmonit          # Terminal-based per-process CPU & RAM monitor
 
 | Requirement | Details |
 |-------------|---------|
-| OS | Ubuntu 20.04, 22.04, or 24.04 LTS |
+| OS | Ubuntu 20.04, 22.04, 24.04 LTS or Debian 11, 12, 13 |
 | Access | Must run as root (`sudo`) |
 | Internet | Required (downloads binaries from GitHub and package repos) |
 | Architecture | amd64 or arm64 |
@@ -211,18 +211,18 @@ pmonit          # Terminal-based per-process CPU & RAM monitor
 - Monitoring ports are **localhost-only** — not reachable from the public internet.
 - SSH root login is **disabled** by `init.sh`. Use `ssh <user>@<server>` then `sudo -i`.
 - UFW firewall allows only port 22 (SSH) by default. Open additional ports as needed with `sudo ufw allow <port>/tcp`.
-- All downloaded binaries come from official sources (GitHub releases, Ubuntu APT, Docker APT).
+- All downloaded binaries come from official sources (GitHub releases, Ubuntu/Debian APT, Docker APT).
 - Cockpit authenticates securely using native Linux system user credentials via PAM.
 
 ---
 
 ## Compatibility
 
-| Script | Ubuntu 20.04 | Ubuntu 22.04 | Ubuntu 24.04 |
-|--------|:---:|:---:|:---:|
-| `init.sh` | ✔ | ✔ | ✔ |
-| `docker.sh` | ✔ | ✔ | ✔ |
-| `nginx.sh` | ✔ | ✔ | ✔ |
+| Script | Ubuntu 20.04 | Ubuntu 22.04 | Ubuntu 24.04 | Debian 11 | Debian 12 | Debian 13 |
+|--------|:---:|:---:|:---:|:---:|:---:|:---:|
+| `init.sh` | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `docker.sh` | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| `nginx.sh` | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
 
 ---
 

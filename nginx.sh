@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║  nginx.sh  —  Interactive Nginx Domain Setup  v4.0.0                         ║
-# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS                                           ║
+# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Debian 11 / 12 / 13                   ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
 # ║  WHAT THIS DOES                                                              ║
@@ -79,7 +79,7 @@ banner() {
     printf  "  ${BLU}${BOLD}║${R}  ${WHT}${BOLD}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
             "nginx.sh  --  Nginx Domain Setup Script  v${SCRIPT_VERSION}"
     printf  "  ${BLU}${BOLD}║${R}  ${GRY}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
-            "Ubuntu 20.04 / 22.04 / 24.04 LTS  |  Static, Node.js, Laravel, PHP"
+            "Ubuntu 20.04+ / Debian 11+  |  Static, Node.js, Laravel, PHP"
     echo -e "${BLU}${BOLD}  ╠${HR2}╣${R}"
     printf  "  ${BLU}${BOLD}║${R}  ${GRN}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
             "acme.sh SSL  --  Let's Encrypt -> ZeroSSL -> BuyPass Go SSL (Multi-CA)"
@@ -133,12 +133,24 @@ check_root() {
 
 # ─── Detect OS ────────────────────────────────────────────────────────────────
 detect_os() {
+  export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+  OS_ID="unknown"
+  OS_VERSION_ID=""
+  OS_CODENAME=""
+  local os_pretty="Linux"
+  if [[ -f /etc/os-release ]]; then
+    source /etc/os-release
+    OS_ID="${ID:-unknown}"
+    OS_VERSION_ID="${VERSION_ID:-}"
+    OS_CODENAME="${VERSION_CODENAME:-}"
+    os_pretty="${PRETTY_NAME:-$OS_ID}"
+  fi
   if   command -v apt-get &>/dev/null; then PKG_MGR="apt";    OS_FAMILY="debian"; NGINX_USER="www-data"; NGINX_GROUP="www-data"
   elif command -v dnf     &>/dev/null; then PKG_MGR="dnf";    OS_FAMILY="rhel";   NGINX_USER="nginx";    NGINX_GROUP="nginx"
   elif command -v yum     &>/dev/null; then PKG_MGR="yum";    OS_FAMILY="rhel";   NGINX_USER="nginx";    NGINX_GROUP="nginx"
   elif command -v pacman  &>/dev/null; then PKG_MGR="pacman"; OS_FAMILY="arch";   NGINX_USER="http";     NGINX_GROUP="http"
   else die "Unsupported OS — cannot detect package manager."; fi
-  info "Detected: ${PKG_MGR} (${OS_FAMILY}, nginx user: ${NGINX_USER})"
+  info "Detected: ${os_pretty} (id=${OS_ID}, pkg=${PKG_MGR}, family=${OS_FAMILY}, nginx user=${NGINX_USER})"
 }
 
 uses_sites_enabled() {
@@ -279,9 +291,13 @@ check_dependencies() {
     if ufw status 2>/dev/null | grep -E '(80/tcp|443/tcp|Nginx)' &>/dev/null; then
       success "Nginx ports (80/443) already permitted in UFW (configured by init.sh) — no duplication needed."
     elif ask_yes_no "Automatically open nginx ports (80/443) in UFW?" "y"; then
-      ufw allow 'Nginx Full' 2>/dev/null && success "Nginx ports (80/443) opened in UFW." || warn "Failed to open nginx ports in UFW."
+      if ufw allow 'Nginx Full' 2>/dev/null || (ufw allow 80/tcp 2>/dev/null && ufw allow 443/tcp 2>/dev/null); then
+        success "Nginx ports (80/443) opened in UFW."
+      else
+        warn "Failed to open nginx ports in UFW."
+      fi
     else
-      info "Ensure ports 80 and 443 are open: sudo ufw allow 'Nginx Full'"
+      info "Ensure ports 80 and 443 are open: sudo ufw allow 80/tcp && sudo ufw allow 443/tcp"
     fi
   elif command -v firewall-cmd &>/dev/null; then
     success "firewalld — ok (firewall detected)"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║  docker.sh  —  Docker CE + Monitoring Integration  v1.0.0                   ║
-# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS                                           ║
+# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Debian 11 / 12 / 13                   ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
 # ║  COMPANION TO: init.sh (Node.js Production Server Provisioner)               ║
@@ -126,7 +126,7 @@ usage() {
     printf  "  ${BLU}${BOLD}║${R}  ${WHT}${BOLD}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
             "docker.sh  --  Docker CE + Cockpit Web Console  v${SCRIPT_VERSION}"
     printf  "  ${BLU}${BOLD}║${R}  ${GRY}%-72s${R}  ${BLU}${BOLD}║${R}\n" \
-            "Companion to init.sh  |  Ubuntu 20.04 / 22.04 / 24.04 LTS"
+            "Companion to init.sh  |  Ubuntu 20.04+ / Debian 11+"
     echo -e "${BLU}${BOLD}  ╚${HR2}╝${R}"
     echo ""
     echo -e "  ${BOLD}${WHT}Usage${R}"
@@ -172,10 +172,18 @@ preflight() {
     ok "Running as root."
 
     # OS check
-    [[ -f /etc/os-release ]] && { source /etc/os-release; ok "OS: ${PRETTY_NAME:-Linux}"; }
-    case "${ID:-}" in
-        ubuntu|debian) ;;
-        *) die "Unsupported OS: ${ID:-unknown}. Requires Ubuntu or Debian." ;;
+    if [[ -f /etc/os-release ]]; then
+        source /etc/os-release
+        OS_ID="${ID:-unknown}"
+        OS_VERSION_ID="${VERSION_ID:-}"
+        OS_CODENAME="${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "")}"
+        ok "OS: ${PRETTY_NAME:-Linux} (id=${OS_ID}, codename=${OS_CODENAME:-n/a})"
+    else
+        die "/etc/os-release not found. Cannot detect OS."
+    fi
+    case "${OS_ID}" in
+        ubuntu|debian) ok "Detected supported distro: ${OS_ID}" ;;
+        *) die "Unsupported OS: ${OS_ID}. Requires Ubuntu or Debian." ;;
     esac
 
     # Resolve deploy user
@@ -229,6 +237,9 @@ preflight() {
 
 check_dependencies() {
     info "Checking required tools and libraries..."
+
+    # Ensure sbin directories are in PATH (Debian 'su' may omit /usr/sbin and /sbin)
+    export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
     # ── Helper ───────────────────────────────────────────────────────────────
     _pkg_install() {
@@ -362,7 +373,7 @@ install_prerequisites() {
     section "03" "System Prerequisites"
 
     local needed=()
-    for pkg in ca-certificates curl gnupg lsb-release apt-transport-https software-properties-common wget git jq make bash-completion; do
+    for pkg in ca-certificates curl gnupg lsb-release apt-transport-https wget git jq make bash-completion; do
         if ! dpkg -s "$pkg" &>/dev/null; then
             needed+=("$pkg")
         fi
@@ -388,18 +399,21 @@ add_docker_repo() {
     section "04" "Docker Official APT Repository"
 
     install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" \
-        | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    curl -fsSL "https://download.docker.com/linux/${OS_ID}/gpg" \
+        | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
     chmod a+r /etc/apt/keyrings/docker.gpg
     ok "Docker GPG key added to /etc/apt/keyrings/docker.gpg"
 
+    local codename="${OS_CODENAME:-${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "")}}"
+    [[ -n "$codename" ]] || die "Could not determine OS codename for Docker APT repository."
+
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-https://download.docker.com/linux/${ID} $(lsb_release -cs) stable" \
+https://download.docker.com/linux/${OS_ID} ${codename} stable" \
         > /etc/apt/sources.list.d/docker.list
 
     apt-get update -qq
     ok "Official Docker APT repository configured."
-    info "Source: download.docker.com/linux/${ID}  channel: stable"
+    info "Source: download.docker.com/linux/${OS_ID}  codename: ${codename}  channel: stable"
 
     section_end
 }
