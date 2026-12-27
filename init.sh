@@ -2405,6 +2405,7 @@ setup_firewall() {
     if [[ "$OPEN_NGINX_PORTS" == true ]]; then
         run "ufw allow 80/tcp comment 'HTTP'"
         run "ufw allow 443/tcp comment 'HTTPS'"
+        run "ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC'"
     fi
 
     if [[ "$OPEN_EMAIL_PORTS" == true ]]; then

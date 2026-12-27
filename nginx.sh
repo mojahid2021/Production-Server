@@ -22,6 +22,8 @@
 # ║                                                                              ║
 # ║  USAGE                                                                       ║
 # ║    sudo ./nginx.sh                    (interactive — recommended)            ║
+# ║    sudo ./nginx.sh --migrate-http     (migrate existing sites to HTTP/2+3)   ║
+# ║    sudo ./nginx.sh --migrate-http -y  (non-interactive migration)            ║
 # ║                                                                              ║
 # ║  SSL PROVIDERS                                                               ║
 # ║    acme.sh  Let's Encrypt → ZeroSSL → BuyPass Go SSL  (multi-CA fallback)   ║
@@ -272,22 +274,24 @@ check_dependencies() {
     success "ufw — ok (firewall detected)"
     if ufw status 2>/dev/null | grep -E '(80/tcp|443/tcp|Nginx)' &>/dev/null; then
       success "Nginx ports (80/443) already permitted in UFW (configured by init.sh) — no duplication needed."
-    elif ask_yes_no "Automatically open nginx ports (80/443) in UFW?" "y"; then
-      ufw allow 'Nginx Full' 2>/dev/null && success "Nginx ports (80/443) opened in UFW." || warn "Failed to open nginx ports in UFW."
+    elif ask_yes_no "Automatically open nginx ports (80/443 TCP + 443 UDP for HTTP/3) in UFW?" "y"; then
+      ufw allow 'Nginx Full' 2>/dev/null && \
+        ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC' 2>/dev/null && \
+        success "Nginx ports (80/443 TCP + 443/udp) opened in UFW." || warn "Failed to open nginx ports in UFW."
     else
-      info "Ensure ports 80 and 443 are open: sudo ufw allow 'Nginx Full'"
+      info "Ensure ports 80/443 TCP and 443/udp are open: sudo ufw allow 'Nginx Full' && sudo ufw allow 443/udp"
     fi
   elif command -v firewall-cmd &>/dev/null; then
     success "firewalld — ok (firewall detected)"
-    if ask_yes_no "Automatically open nginx ports (80/443) in firewalld?" "y"; then
-      firewall-cmd --add-service=http --add-service=https --permanent 2>/dev/null && \
+    if ask_yes_no "Automatically open nginx ports (80/443 TCP + 443/udp for HTTP/3) in firewalld?" "y"; then
+      firewall-cmd --add-service=http --add-service=https --add-port=443/udp --permanent 2>/dev/null && \
       firewall-cmd --reload 2>/dev/null && \
-      success "Nginx ports (80/443) opened in firewalld." || warn "Failed to open nginx ports in firewalld."
+      success "Nginx ports (80/443 TCP + 443/udp) opened in firewalld." || warn "Failed to open nginx ports in firewalld."
     else
-      info "Ensure ports open: firewall-cmd --add-service=http --add-service=https --permanent"
+      info "Ensure ports open: firewall-cmd --add-service=http --add-service=https --add-port=443/udp --permanent"
     fi
   else
-    info "No ufw/firewalld detected — ensure ports 80 and 443 are open manually."
+    info "No ufw/firewalld detected — ensure ports 80, 443/tcp, and 443/udp are open manually."
   fi
 
   echo ""
@@ -312,6 +316,78 @@ install_nginx() {
     pacman) pacman -Sy --noconfirm nginx && systemctl enable nginx ;;
   esac
   success "Nginx installed."
+}
+
+# ─── Check whether installed Nginx supports `http2 on;` (>= 1.25.1) ──────────
+nginx_supports_http2_directive() {
+  local ver="${NGINX_VERSION:-}"
+  if [[ -z "$ver" ]]; then
+    ver=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+  fi
+  [[ -z "$ver" ]] && return 1
+  local major=0 minor=0 patch=0
+  IFS='.' read -r major minor patch <<< "$ver"
+  major="${major:-0}"; minor="${minor:-0}"; patch="${patch:-0}"
+  # Strip any trailing non-digit characters (e.g. "1.25.1-ubuntu1")
+  major="${major%%[!0-9]*}"; minor="${minor%%[!0-9]*}"; patch="${patch%%[!0-9]*}"
+  major="${major:-0}"; minor="${minor:-0}"; patch="${patch:-0}"
+  if (( major > 1 || (major == 1 && minor > 25) || (major == 1 && minor == 25 && patch >= 1) )); then
+    return 0
+  fi
+  return 1
+}
+
+# ─── Check whether installed Nginx was compiled with HTTP/3 (QUIC) ───────────
+nginx_supports_http3() {
+  command -v nginx &>/dev/null || return 1
+  nginx -V 2>&1 | grep -q -- '--with-http_v3_module'
+}
+
+# ─── Ensure a single global QUIC reuseport listener exists ───────────────────
+ensure_quic_reuseport_listener() {
+  local quic_conf="/etc/nginx/conf.d/00-quic-reuseport.conf"
+  if [[ -f "$quic_conf" ]]; then
+    return 0
+  fi
+  if grep -RqsE '^[[:space:]]*listen[[:space:]]+([^#]*[[:space:]])?443[[:space:]][^#]*quic[^#]*(reuseport|default_server)' \
+      /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/nginx/nginx.conf 2>/dev/null; then
+    info "Existing QUIC reuseport/default_server listener detected — skipping global file creation."
+    return 0
+  fi
+  mkdir -p /etc/nginx/conf.d
+  cat > "$quic_conf" <<'QUIC'
+# Managed by nginx.sh — single global QUIC reuseport listener for HTTP/3
+server {
+    listen 443 quic reuseport default_server;
+    listen [::]:443 quic reuseport default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+QUIC
+  success "Global HTTP/3 QUIC listener configured → ${quic_conf}"
+}
+
+# ─── Ensure UDP port 443 is open for HTTP/3 (QUIC) ───────────────────────────
+open_http3_firewall_port() {
+  if command -v ufw &>/dev/null; then
+    if ufw status 2>/dev/null | grep -qE '443/udp'; then
+      success "UDP port 443 (HTTP/3 QUIC) already permitted in UFW."
+    elif ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC' >/dev/null 2>&1; then
+      success "UDP port 443 (HTTP/3 QUIC) opened in UFW."
+    else
+      warn "Failed to open UDP port 443 in UFW — run: sudo ufw allow 443/udp"
+    fi
+  elif command -v firewall-cmd &>/dev/null; then
+    if firewall-cmd --list-ports 2>/dev/null | grep -q '443/udp'; then
+      success "UDP port 443 (HTTP/3 QUIC) already permitted in firewalld."
+    elif firewall-cmd --add-port=443/udp --permanent >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
+      success "UDP port 443 (HTTP/3 QUIC) opened in firewalld."
+    else
+      warn "Failed to open UDP port 443 in firewalld — run: sudo firewall-cmd --add-port=443/udp --permanent && sudo firewall-cmd --reload"
+    fi
+  else
+    info "Ensure UDP port 443 is open in your firewall for HTTP/3 (QUIC)."
+  fi
 }
 
 # ─── Install acme.sh ──────────────────────────────────────────────────────────
@@ -415,6 +491,13 @@ collect_domain() {
   section "Domain"
   while true; do
     DOMAIN=$(ask_input "Enter your domain name" "")
+    # Trim leading/trailing whitespace, then strip protocol prefix and path
+    DOMAIN="${DOMAIN#"${DOMAIN%%[![:space:]]*}"}"
+    DOMAIN="${DOMAIN%"${DOMAIN##*[![:space:]]}"}"
+    DOMAIN="${DOMAIN#http://}"
+    DOMAIN="${DOMAIN#https://}"
+    DOMAIN="${DOMAIN%%/*}"
+    DOMAIN="${DOMAIN%"${DOMAIN##*[![:space:]]}"}"
     [[ -n "$DOMAIN" ]] && break
     warn "Domain name cannot be empty."
   done
@@ -555,7 +638,7 @@ HTML
 collect_ssl() {
   section "SSL / HTTPS"
 
-  FEAT_SSL=false; SSL_MODE=""; HTTP_TO_HTTPS=false; HSTS=false
+  FEAT_SSL=false; SSL_MODE=""; HTTP_TO_HTTPS=false; HSTS=false; FEAT_HTTP3=false
   SSL_CERT_PATH=""; SSL_KEY_PATH=""; ACME_CA="letsencrypt"
 
   ask_yes_no "Enable SSL/HTTPS?" "y" || return 0
@@ -593,6 +676,11 @@ collect_ssl() {
 
   ask_yes_no "Redirect HTTP → HTTPS?" "y"  && HTTP_TO_HTTPS=true
   ask_yes_no "Enable HSTS header?" "y"     && HSTS=true
+  if nginx_supports_http3; then
+    ask_yes_no "Enable HTTP/3 (QUIC over UDP 443) alongside HTTP/2?" "y" && FEAT_HTTP3=true || true
+  else
+    info "HTTP/3 (QUIC) not available in this Nginx build — using HTTP/2."
+  fi
 }
 
 # ─── STEP 4 — Performance ─────────────────────────────────────────────────────
@@ -740,13 +828,26 @@ confirm_summary() {
     esac
     echo -e "  ${BOLD}HTTP→HTTPS     :${RESET} ${HTTP_TO_HTTPS}"
     echo -e "  ${BOLD}HSTS           :${RESET} ${HSTS}"
+    if [[ "${FEAT_HTTP3:-false}" == "true" ]]; then
+      echo -e "  ${BOLD}HTTP protocols :${RESET} HTTP/2 + HTTP/3 (QUIC, UDP 443)"
+    else
+      echo -e "  ${BOLD}HTTP protocols :${RESET} HTTP/2"
+    fi
   fi
   echo ""
   echo -e "  ${BOLD}── Performance ──────────────────────────────${RESET}"
   echo -e "  ${BOLD}Gzip           :${RESET} ${FEAT_GZIP}"
   echo -e "  ${BOLD}Static cache   :${RESET} ${FEAT_CACHE}"
-  echo -e "  ${BOLD}Rate limiting  :${RESET} ${FEAT_RATE_LIMIT}${FEAT_RATE_LIMIT:+ (${RATE_LIMIT_RPS}, burst ${RATE_LIMIT_BURST})}"
-  echo -e "  ${BOLD}Conn limit     :${RESET} ${FEAT_CONN_LIMIT}${FEAT_CONN_LIMIT:+ (max ${CONN_LIMIT_MAX}/IP)}"
+  if [[ "$FEAT_RATE_LIMIT" == "true" ]]; then
+    echo -e "  ${BOLD}Rate limiting  :${RESET} ${FEAT_RATE_LIMIT} (${RATE_LIMIT_RPS}, burst ${RATE_LIMIT_BURST})"
+  else
+    echo -e "  ${BOLD}Rate limiting  :${RESET} ${FEAT_RATE_LIMIT}"
+  fi
+  if [[ "$FEAT_CONN_LIMIT" == "true" ]]; then
+    echo -e "  ${BOLD}Conn limit     :${RESET} ${FEAT_CONN_LIMIT} (max ${CONN_LIMIT_MAX}/IP)"
+  else
+    echo -e "  ${BOLD}Conn limit     :${RESET} ${FEAT_CONN_LIMIT}"
+  fi
   echo ""
   echo -e "  ${BOLD}── File upload ──────────────────────────────${RESET}"
   echo -e "  ${BOLD}Upload         :${RESET} ${FEAT_UPLOAD}"
@@ -760,10 +861,18 @@ confirm_summary() {
   echo -e "  ${BOLD}── Security ─────────────────────────────────${RESET}"
   echo -e "  ${BOLD}Sec headers    :${RESET} ${FEAT_SECURITY}  |  Hide version: ${FEAT_HIDE_VERSION}"
   echo -e "  ${BOLD}Block dotfiles :${RESET} ${FEAT_BLOCK_DOTFILES}  |  Sensitive types: ${FEAT_BLOCK_SENSITIVE}"
-  echo -e "  ${BOLD}Limit methods  :${RESET} ${FEAT_LIMIT_METHODS}${FEAT_LIMIT_METHODS:+ (${ALLOWED_METHODS})}"
+  if [[ "$FEAT_LIMIT_METHODS" == "true" ]]; then
+    echo -e "  ${BOLD}Limit methods  :${RESET} ${FEAT_LIMIT_METHODS} (${ALLOWED_METHODS})"
+  else
+    echo -e "  ${BOLD}Limit methods  :${RESET} ${FEAT_LIMIT_METHODS}"
+  fi
   echo -e "  ${BOLD}Block bots     :${RESET} ${FEAT_BLOCK_BOTS}  |  Attacks: ${FEAT_BLOCK_ATTACKS}"
   echo -e "  ${BOLD}XML-RPC block  :${RESET} ${FEAT_BLOCK_XMLRPC}  |  Buffer limits: ${FEAT_BUFFER_LIMITS}"
-  echo -e "  ${BOLD}IP restriction :${RESET} ${FEAT_IP_RESTRICT}${FEAT_IP_RESTRICT:+ (${RESTRICTED_PATH} → ${ALLOWED_IPS})}"
+  if [[ "$FEAT_IP_RESTRICT" == "true" ]]; then
+    echo -e "  ${BOLD}IP restriction :${RESET} ${FEAT_IP_RESTRICT} (${RESTRICTED_PATH} → ${ALLOWED_IPS})"
+  else
+    echo -e "  ${BOLD}IP restriction :${RESET} ${FEAT_IP_RESTRICT}"
+  fi
   divider
   ask_yes_no "Proceed with this configuration?" "y" || { echo "Aborted. No changes made."; exit 0; }
 }
@@ -802,6 +911,10 @@ generate_config() {
       ssl_key="$SSL_KEY_PATH"
       ;;
   esac
+
+  if [[ "$FEAT_SSL" == "true" && "${FEAT_HTTP3:-false}" == "true" ]]; then
+    ensure_quic_reuseport_listener
+  fi
 
   {
     echo "# ============================================================================="
@@ -891,8 +1004,24 @@ REDIR
     # Main server block
     echo "server {"
     if [[ "$FEAT_SSL" == "true" ]]; then
-      echo "    listen 443 ssl http2;"
-      echo "    listen [::]:443 ssl http2;"
+      if nginx_supports_http2_directive; then
+        echo "    listen 443 ssl;"
+        echo "    listen [::]:443 ssl;"
+        if [[ "${FEAT_HTTP3:-false}" == "true" ]]; then
+          echo "    listen 443 quic;"
+          echo "    listen [::]:443 quic;"
+        fi
+        echo "    http2 on;"
+        [[ "${FEAT_HTTP3:-false}" == "true" ]] && echo "    http3 on;"
+      else
+        echo "    listen 443 ssl http2;"
+        echo "    listen [::]:443 ssl http2;"
+        if [[ "${FEAT_HTTP3:-false}" == "true" ]]; then
+          echo "    listen 443 quic;"
+          echo "    listen [::]:443 quic;"
+          echo "    http3 on;"
+        fi
+      fi
     else
       echo "    listen 80;"
       echo "    listen [::]:80;"
@@ -929,20 +1058,32 @@ REDIR
     ssl_session_cache         shared:SSL:10m;
     ssl_session_timeout       1d;
     ssl_session_tickets       off;
+    # NOTE: OCSP stapling is intentionally omitted for ACME/self-signed certs
+    # because Let's Encrypt permanently discontinued OCSP in 2025.
+SSLP
+      if [[ "${SSL_MODE:-}" == "manual" && -f "$ssl_crt" ]]; then
+        local _ocsp_uri=""
+        _ocsp_uri=$(openssl x509 -in "$ssl_crt" -noout -ocsp_uri 2>/dev/null || true)
+        if [[ -n "$_ocsp_uri" ]]; then
+          cat <<'OCSP'
     ssl_stapling              on;
     ssl_stapling_verify       on;
-    # ── OCSP stapling with trusted certificate chain ────────────────────────
     ssl_trusted_certificate   /etc/ssl/certs/ca-certificates.crt;
-    # ── DNS Resolver — Cloudflare priority (privacy-first, fast) ────────────
     resolver                  1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 valid=300s;
     resolver_timeout          5s;
-
-SSLP
+OCSP
+        fi
+      fi
+      echo ""
     fi
 
     # HSTS
     [[ "$FEAT_SSL" == "true" && "$HSTS" == "true" ]] && \
       echo "    add_header Strict-Transport-Security \"max-age=63072000; includeSubDomains; preload\" always;"
+
+    # Advertise HTTP/3 (QUIC)
+    [[ "$FEAT_SSL" == "true" && "${FEAT_HTTP3:-false}" == "true" ]] && \
+      echo "    add_header Alt-Svc 'h3=\":443\"; ma=86400' always;"
 
     # Security headers
     [[ "$FEAT_SECURITY" == "true" ]] && cat <<'SECHDR'
@@ -1025,7 +1166,11 @@ SENS
     if [[ "$FEAT_IP_RESTRICT" == "true" ]]; then
       echo ""
       echo "    location ~ ^${RESTRICTED_PATH}(/|\$) {"
-      for _ip in $ALLOWED_IPS; do echo "        allow ${_ip};"; done
+      local -a _ip_list=()
+      IFS=' ' read -ra _ip_list <<< "$ALLOWED_IPS"
+      for _ip in "${_ip_list[@]}"; do
+        [[ -n "$_ip" ]] && echo "        allow ${_ip};"
+      done
       echo "        deny  all;"
       echo "    }"
     fi
@@ -1134,8 +1279,8 @@ enable_site() {
 issue_acmesh_cert() {
   local ca_server="$1"      # ACME server URL or alias
   local ca_name="$2"        # Human-readable name
-  local domains="-d ${DOMAIN}"
-  [[ "$ENABLE_WWW" == "true" ]] && domains+=" -d www.${DOMAIN}"
+  local -a domain_args=(-d "${DOMAIN}")
+  [[ "$ENABLE_WWW" == "true" ]] && domain_args+=(-d "www.${DOMAIN}")
 
   local cert_dir="/etc/ssl/acmesh/${DOMAIN}"
   mkdir -p "$cert_dir"
@@ -1148,11 +1293,11 @@ issue_acmesh_cert() {
   "$ACMESH_BIN" --issue \
     --server "$ca_server" \
     --webroot "/var/www/letsencrypt" \
-    $domains \
+    "${domain_args[@]}" \
     --keylength ec-256 \
     --force 2>&1 | tail -8 || _issue_rc=$?
 
-  if [[ "$_issue_rc" -eq 0 ]] || "$ACMESH_BIN" --list 2>/dev/null | grep -q "^${DOMAIN}"; then
+  if [[ "$_issue_rc" -eq 0 || "$_issue_rc" -eq 2 ]]; then
     # Install/copy certs to a stable path that nginx references
     "$ACMESH_BIN" --install-cert \
       -d "${DOMAIN}" \
@@ -1201,6 +1346,7 @@ issue_acmesh_cert() {
 handle_ssl_setup() {
   [[ "$FEAT_SSL" != "true" ]] && return
   section "SSL Certificate Setup"
+  SSL_ISSUED=true
 
   case "$SSL_MODE" in
     # ── acme.sh ───────────────────────────────────────────────────────────────
@@ -1264,18 +1410,27 @@ TMPVH
         warn "Nginx config test failed before cert issuance — HTTP-01 challenge may fail."
       fi
 
+      local _retry_domains="-d ${DOMAIN}"
+      [[ "$ENABLE_WWW" == "true" ]] && _retry_domains+=" -d www.${DOMAIN}"
+
       case "$ACME_CA" in
         letsencrypt)
-          issue_acmesh_cert "letsencrypt" "Let's Encrypt" || \
-            warn "Let's Encrypt failed. Try: ${ACMESH_BIN} --issue --server letsencrypt -d ${DOMAIN}"
+          if ! issue_acmesh_cert "letsencrypt" "Let's Encrypt"; then
+            SSL_ISSUED=false
+            warn "Let's Encrypt failed. Try: ${ACMESH_BIN} --issue --server letsencrypt --webroot /var/www/letsencrypt ${_retry_domains}"
+          fi
           ;;
         zerossl)
-          issue_acmesh_cert "zerossl" "ZeroSSL" || \
-            warn "ZeroSSL failed."
+          if ! issue_acmesh_cert "zerossl" "ZeroSSL"; then
+            SSL_ISSUED=false
+            warn "ZeroSSL failed. Try: ${ACMESH_BIN} --issue --server zerossl --webroot /var/www/letsencrypt ${_retry_domains}"
+          fi
           ;;
         buypass)
-          issue_acmesh_cert "https://api.buypass.com/acme/directory" "BuyPass Go SSL" || \
-            warn "BuyPass failed."
+          if ! issue_acmesh_cert "https://api.buypass.com/acme/directory" "BuyPass Go SSL"; then
+            SSL_ISSUED=false
+            warn "BuyPass failed. Try: ${ACMESH_BIN} --issue --server https://api.buypass.com/acme/directory --webroot /var/www/letsencrypt ${_retry_domains}"
+          fi
           ;;
         multi)
           info "Multi-CA mode: trying Let's Encrypt first..."
@@ -1458,6 +1613,9 @@ handle_basic_auth() {
 # ─── Test & reload ────────────────────────────────────────────────────────────
 test_and_reload() {
   section "Testing & Reloading Nginx"
+  if [[ "${FEAT_SSL:-false}" == "true" && "${FEAT_HTTP3:-false}" == "true" ]]; then
+    open_http3_firewall_port
+  fi
   nginx -t 2>&1 || { error "Config test FAILED."; warn "Fix: ${CONF_FILE}"; exit 1; }
   success "Config test passed."
   systemctl reload nginx 2>/dev/null || service nginx reload 2>/dev/null || \
@@ -1480,9 +1638,15 @@ test_and_reload() {
 # ─── Final summary ────────────────────────────────────────────────────────────
 final_summary() {
   divider
-  echo -e "${GREEN}${BOLD}"
-  echo "  ✅  Setup complete!"
-  echo -e "${RESET}"
+  if [[ "${SSL_MODE:-}" == "acmesh" && "${SSL_ISSUED:-true}" != "true" ]]; then
+    echo -e "${YELLOW}${BOLD}"
+    echo "  ⚠   Setup finished, but SSL certificate issuance failed (temporary 1-day self-signed cert is active)."
+    echo -e "${RESET}"
+  else
+    echo -e "${GREEN}${BOLD}"
+    echo "  ✅  Setup complete!"
+    echo -e "${RESET}"
+  fi
   local proto="http"; [[ "$FEAT_SSL" == "true" ]] && proto="https"
   echo -e "  ${BOLD}Live URL       :${RESET} ${proto}://${DOMAIN}"
   [[ "$ENABLE_WWW" == "true" ]] && \
@@ -1491,6 +1655,13 @@ final_summary() {
   echo -e "  ${BOLD}Config         :${RESET} /etc/nginx/sites-available/${DOMAIN}.conf"
   echo -e "  ${BOLD}Document root  :${RESET} ${ROOT_DIR}"
   [[ -n "${UPLOAD_DIR:-}" ]] && echo -e "  ${BOLD}Upload dir     :${RESET} ${UPLOAD_DIR}  (max ${UPLOAD_MAX_SIZE})"
+  if [[ "${FEAT_SSL:-false}" == "true" ]]; then
+    if [[ "${FEAT_HTTP3:-false}" == "true" ]]; then
+      echo -e "  ${BOLD}Protocols      :${RESET} HTTP/2 + HTTP/3 (QUIC, UDP 443)"
+    else
+      echo -e "  ${BOLD}Protocols      :${RESET} HTTP/2"
+    fi
+  fi
   if [[ "${SSL_MODE:-}" == "acmesh" ]]; then
     echo -e "  ${BOLD}SSL certs      :${RESET} /etc/ssl/acmesh/${DOMAIN}/"
     echo -e "  ${BOLD}Renewal        :${RESET} Automatic (acme.sh cron, 3 AM daily)"
@@ -1506,8 +1677,351 @@ final_summary() {
   divider
 }
 
+# ─── Migrate a single Nginx config file to modern HTTP/2 + HTTP/3 ────────────
+migrate_http_conf_file() {
+  local src="$1"
+  local dst="$2"
+  local migrate_http2="${3:-0}"
+  local enable_http3="${4:-0}"
+  local disable_stapling="${5:-0}"
+
+  awk \
+    -v migrate_http2="$migrate_http2" \
+    -v enable_http3="$enable_http3" \
+    -v disable_stapling="$disable_stapling" '
+    function count_char(s, ch,    i, n) {
+      n = 0
+      for (i = 1; i <= length(s); i++) {
+        if (substr(s, i, 1) == ch) n++
+      }
+      return n
+    }
+
+    function split_comment(line,    pos) {
+      pos = index(line, "#")
+      if (pos > 0) {
+        code_part = substr(line, 1, pos - 1)
+        comment_part = substr(line, pos)
+      } else {
+        code_part = line
+        comment_part = ""
+      }
+    }
+
+    function reset_block() {
+      in_server = 0
+      depth = 0
+      buf_len = 0
+      is_ssl_443 = 0
+      has_ipv4_ssl = 0
+      has_ipv6_ssl = 0
+      has_ipv4_quic = 0
+      has_ipv6_quic = 0
+      has_http2_dir = 0
+      has_http3_dir = 0
+      has_altsvc = 0
+      last_listen_idx = 0
+      indent = "    "
+    }
+
+    function flush_block(    i, line, lead, rest, ws_len) {
+      if (!is_ssl_443) {
+        for (i = 1; i <= buf_len; i++) {
+          print buf[i]
+        }
+        reset_block()
+        return
+      }
+
+      for (i = 1; i <= buf_len; i++) {
+        line = buf[i]
+        split_comment(line)
+
+        if (migrate_http2 == 1 && code_part ~ /^[[:space:]]*listen[[:space:]]+/) {
+          if (code_part ~ /(^|[[:space:]:])443([[:space:];])/ && code_part ~ /[[:space:]]http2([[:space:];])/) {
+            while (match(code_part, /[[:space:]]+http2([[:space:];])/)) {
+              code_part = substr(code_part, 1, RSTART - 1) substr(code_part, RSTART + RLENGTH - 1)
+            }
+            line = code_part comment_part
+          }
+        }
+
+        if (enable_http3 == 1 && code_part ~ /^[[:space:]]*ssl_protocols[[:space:]]+/ && code_part !~ /TLSv1\.3/) {
+          sub(/[[:space:]]*;/, " TLSv1.3;", code_part)
+          line = code_part comment_part
+        }
+
+        if (disable_stapling == 1 && code_part ~ /^[[:space:]]*ssl_stapling(_verify)?[[:space:]]+/) {
+          match(line, /^[[:space:]]*/)
+          ws_len = RLENGTH
+          lead = substr(line, 1, ws_len)
+          rest = substr(line, ws_len + 1)
+          line = lead "# " rest " # disabled: no OCSP responder"
+        }
+
+        print line
+
+        if (i == last_listen_idx) {
+          if (enable_http3 == 1 && has_ipv4_ssl && !has_ipv4_quic) {
+            print indent "listen 443 quic;"
+          }
+          if (enable_http3 == 1 && has_ipv6_ssl && !has_ipv6_quic) {
+            print indent "listen [::]:443 quic;"
+          }
+          if (migrate_http2 == 1 && !has_http2_dir) {
+            print indent "http2 on;"
+          }
+          if (enable_http3 == 1 && !has_http3_dir) {
+            print indent "http3 on;"
+          }
+          if (enable_http3 == 1 && !has_altsvc) {
+            print indent "add_header Alt-Svc \x27h3=\":443\"; ma=86400\x27 always;"
+          }
+        }
+      }
+
+      reset_block()
+    }
+
+    BEGIN { reset_block() }
+
+    {
+      split_comment($0)
+
+      if (!in_server) {
+        if (code_part ~ /^[[:space:]]*server[[:space:]]*\{/) {
+          in_server = 1
+          depth = count_char(code_part, "{") - count_char(code_part, "}")
+          buf_len = 1
+          buf[buf_len] = $0
+          if (depth <= 0) {
+            flush_block()
+          }
+        } else {
+          print $0
+        }
+        next
+      }
+
+      buf_len++
+      buf[buf_len] = $0
+
+      if (depth == 1) {
+        if (code_part ~ /^[[:space:]]*listen[[:space:]]+/) {
+          if (code_part ~ /(^|[[:space:]:])443([[:space:];])/) {
+            last_listen_idx = buf_len
+            if (match($0, /^[[:space:]]*/)) {
+              if (RLENGTH > 0) indent = substr($0, 1, RLENGTH)
+            }
+            if (code_part ~ /[[:space:]]ssl([[:space:];])/) {
+              is_ssl_443 = 1
+              if (code_part ~ /\[::\]:443/) {
+                has_ipv6_ssl = 1
+              } else {
+                has_ipv4_ssl = 1
+              }
+            }
+            if (code_part ~ /[[:space:]]quic([[:space:];])/) {
+              if (code_part ~ /\[::\]:443/) {
+                has_ipv6_quic = 1
+              } else {
+                has_ipv4_quic = 1
+              }
+            }
+          }
+        } else if (code_part ~ /^[[:space:]]*http2[[:space:]]+on[[:space:]]*;/) {
+          has_http2_dir = 1
+        } else if (code_part ~ /^[[:space:]]*http3[[:space:]]+on[[:space:]]*;/) {
+          has_http3_dir = 1
+        } else if (code_part ~ /Alt-Svc/) {
+          has_altsvc = 1
+        }
+      }
+
+      depth += count_char(code_part, "{") - count_char(code_part, "}")
+      if (depth <= 0) {
+        flush_block()
+      }
+    }
+
+    END {
+      if (in_server && buf_len > 0) {
+        flush_block()
+      }
+    }
+  ' "$src" > "$dst"
+}
+
+# ─── Migrate all existing sites in /etc/nginx/sites-available/ ───────────────
+migrate_http_protocols() {
+  local auto_yes="${1:-false}"
+  section "HTTP/2 & HTTP/3 Migration"
+
+  if ! command -v nginx &>/dev/null; then
+    die "Nginx is not installed."
+  fi
+
+  NGINX_VERSION=$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "unknown")
+  info "Detected Nginx version: ${NGINX_VERSION}"
+
+  local migrate_http2=0
+  local enable_http3=0
+  if nginx_supports_http2_directive; then
+    migrate_http2=1
+    success "Modern 'http2 on;' directive supported (Nginx >= 1.25.1)."
+  else
+    warn "Nginx < 1.25.1 — keeping legacy 'listen 443 ssl http2;' syntax."
+  fi
+
+  if nginx_supports_http3; then
+    enable_http3=1
+    success "HTTP/3 (QUIC) module detected (--with-http_v3_module)."
+  else
+    warn "HTTP/3 (QUIC) module not compiled into this Nginx build — migrating HTTP/2 only."
+  fi
+
+  if (( migrate_http2 == 0 && enable_http3 == 0 )); then
+    warn "Installed Nginx (${NGINX_VERSION}) does not support modern 'http2 on;' or HTTP/3. Nothing to migrate."
+    return 0
+  fi
+
+  local sites_avail="/etc/nginx/sites-available"
+  local -a configs=()
+  local f base
+  shopt -s nullglob
+  for f in "${sites_avail}"/*.conf; do
+    base="$(basename "$f")"
+    [[ "$base" == *.bak* || "$base" == _acme_challenge_* ]] && continue
+    configs+=("$f")
+  done
+  shopt -u nullglob
+
+  if (( ${#configs[@]} == 0 )); then
+    info "No site configs found in ${sites_avail}."
+    return 0
+  fi
+
+  info "Found ${#configs[@]} site config(s) to inspect in ${sites_avail}."
+  if [[ "$auto_yes" != "true" ]]; then
+    ask_yes_no "Proceed with backing up and migrating existing SSL site configs?" "y" || {
+      info "Migration cancelled. No changes made."
+      return 0
+    }
+  fi
+
+  local backup_dir="/etc/nginx/backups/http-migrate-$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$backup_dir"
+  local quic_conf="/etc/nginx/conf.d/00-quic-reuseport.conf"
+  local quic_conf_existed=false
+  [[ -f "$quic_conf" ]] && quic_conf_existed=true
+  local quic_conf_created=false
+
+  local -a changed_files=()
+  local tmp_out cert_path ocsp_uri disable_stapling
+  tmp_out="$(mktemp)"
+
+  for f in "${configs[@]}"; do
+    disable_stapling=0
+    cert_path=$(awk '/^[[:space:]]*ssl_certificate[[:space:]]+/ { gsub(/;/, "", $2); print $2; exit }' "$f" 2>/dev/null || true)
+    if [[ -n "$cert_path" ]]; then
+      if [[ -f "$cert_path" ]]; then
+        ocsp_uri=$(openssl x509 -in "$cert_path" -noout -ocsp_uri 2>/dev/null || true)
+        [[ -z "$ocsp_uri" ]] && disable_stapling=1
+      elif [[ "$cert_path" == /etc/ssl/acmesh/* || "$cert_path" == /etc/letsencrypt/* || "$cert_path" == /etc/ssl/selfsigned/* ]]; then
+        disable_stapling=1
+      fi
+    fi
+
+    migrate_http_conf_file "$f" "$tmp_out" "$migrate_http2" "$enable_http3" "$disable_stapling"
+    if ! cmp -s "$f" "$tmp_out"; then
+      cp -p "$f" "${backup_dir}/$(basename "$f")"
+      cp "$tmp_out" "$f"
+      changed_files+=("$f")
+      success "Migrated → ${f}"
+    else
+      info "Already up to date: ${f}"
+    fi
+  done
+  rm -f "$tmp_out"
+
+  if (( enable_http3 == 1 )); then
+    ensure_quic_reuseport_listener
+    if [[ "$quic_conf_existed" == "false" && -f "$quic_conf" ]]; then
+      quic_conf_created=true
+    fi
+    open_http3_firewall_port
+  fi
+
+  section "Testing & Reloading Nginx"
+  if nginx -t 2>&1; then
+    success "Config test passed."
+    systemctl reload nginx 2>/dev/null || service nginx reload 2>/dev/null || \
+      warn "Could not reload — run: sudo systemctl reload nginx"
+    success "Nginx reloaded."
+    divider
+    echo -e "${GREEN}${BOLD}"
+    echo "  ✅  HTTP/2 & HTTP/3 migration complete!"
+    echo -e "${RESET}"
+    echo -e "  ${BOLD}Configs updated:${RESET} ${#changed_files[@]}"
+    echo -e "  ${BOLD}Backup dir     :${RESET} ${backup_dir}"
+    (( enable_http3 == 1 )) && echo -e "  ${BOLD}QUIC listener  :${RESET} ${quic_conf}"
+    echo ""
+    echo -e "  ${CYAN}Verify:${RESET}"
+    echo -e "  sudo nginx -t"
+    echo -e "  curl -I --http2 https://your-domain.com"
+    (( enable_http3 == 1 )) && echo -e "  curl -I --http3 https://your-domain.com"
+    divider
+  else
+    error "nginx -t FAILED — rolling back all changes..."
+    local cf
+    for cf in "${changed_files[@]}"; do
+      cp -p "${backup_dir}/$(basename "$cf")" "$cf"
+      warn "Restored: ${cf}"
+    done
+    if [[ "$quic_conf_created" == "true" ]]; then
+      rm -f "$quic_conf"
+      warn "Removed: ${quic_conf}"
+    fi
+    die "Migration rolled back. Original configs preserved in ${backup_dir}."
+  fi
+}
+
+# ─── Usage ────────────────────────────────────────────────────────────────────
+show_usage() {
+  cat <<USAGE
+Usage: sudo ./nginx.sh [OPTIONS]
+
+Options:
+  (no options)           Interactive domain setup wizard
+  --migrate-http         Migrate existing SSL sites to modern HTTP/2 + HTTP/3
+  --migrate              Alias for --migrate-http
+  --migrate-http2-http3  Alias for --migrate-http
+  -y, --yes              Skip confirmation prompt during migration
+  -h, --help             Show this help message
+USAGE
+}
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 main() {
+  local mode="wizard"
+  local auto_yes="false"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --migrate|--migrate-http|--migrate-http2-http3) mode="migrate" ;;
+      -y|--yes) auto_yes="true" ;;
+      -h|--help) show_usage; exit 0 ;;
+      *) die "Unknown option: $1 (try --help)" ;;
+    esac
+    shift
+  done
+
+  if [[ "$mode" == "migrate" ]]; then
+    banner
+    check_root
+    migrate_http_protocols "$auto_yes"
+    exit 0
+  fi
+
   banner
   check_root
   detect_os
