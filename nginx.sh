@@ -292,23 +292,15 @@ check_dependencies() {
     success "ufw — ok (firewall detected)"
     if ufw status 2>/dev/null | grep -E '(80/tcp|443/tcp|Nginx)' &>/dev/null; then
       success "Nginx ports (80/443) already permitted in UFW (configured by init.sh) — no duplication needed."
-<<<<<<< HEAD
-    elif ask_yes_no "Automatically open nginx ports (80/443 TCP + 443 UDP for HTTP/3) in UFW?" "y"; then
-      ufw allow 'Nginx Full' 2>/dev/null && \
-        ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC' 2>/dev/null && \
-        success "Nginx ports (80/443 TCP + 443/udp) opened in UFW." || warn "Failed to open nginx ports in UFW."
-    else
-      info "Ensure ports 80/443 TCP and 443/udp are open: sudo ufw allow 'Nginx Full' && sudo ufw allow 443/udp"
-=======
-    elif ask_yes_no "Automatically open nginx ports (80/443) in UFW?" "y"; then
-      if ufw allow 'Nginx Full' 2>/dev/null || (ufw allow 80/tcp 2>/dev/null && ufw allow 443/tcp 2>/dev/null); then
-        success "Nginx ports (80/443) opened in UFW."
+    elif ask_yes_no "Automatically open nginx ports (80/443 TCP + 443/udp for HTTP/3) in UFW?" "y"; then
+      if (ufw allow 'Nginx Full' 2>/dev/null || (ufw allow 80/tcp 2>/dev/null && ufw allow 443/tcp 2>/dev/null)) && \
+         ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC' 2>/dev/null; then
+        success "Nginx ports (80/443 TCP + 443/udp) opened in UFW."
       else
         warn "Failed to open nginx ports in UFW."
       fi
     else
-      info "Ensure ports 80 and 443 are open: sudo ufw allow 80/tcp && sudo ufw allow 443/tcp"
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
+      info "Ensure ports 80/443 TCP and 443/udp are open: sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp"
     fi
   elif command -v firewall-cmd &>/dev/null; then
     success "firewalld — ok (firewall detected)"
@@ -522,17 +514,12 @@ collect_domain() {
   section "Domain"
   while true; do
     DOMAIN=$(ask_input "Enter your domain name" "")
-<<<<<<< HEAD
     # Trim leading/trailing whitespace, then strip protocol prefix and path
     DOMAIN="${DOMAIN#"${DOMAIN%%[![:space:]]*}"}"
     DOMAIN="${DOMAIN%"${DOMAIN##*[![:space:]]}"}"
     DOMAIN="${DOMAIN#http://}"
     DOMAIN="${DOMAIN#https://}"
     DOMAIN="${DOMAIN%%/*}"
-    DOMAIN="${DOMAIN%"${DOMAIN##*[![:space:]]}"}"
-    [[ -n "$DOMAIN" ]] && break
-    warn "Domain name cannot be empty."
-=======
     DOMAIN="${DOMAIN,,}"
     DOMAIN="${DOMAIN//[[:space:]]/}"
     if [[ -z "$DOMAIN" ]]; then
@@ -542,7 +529,6 @@ collect_domain() {
     else
       warn "Enter a valid domain name (e.g. example.com or sub.example.com)."
     fi
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
   done
   info "Domain: ${DOMAIN}"
 
@@ -915,7 +901,6 @@ confirm_summary() {
   echo -e "  ${BOLD}── Performance ──────────────────────────────${RESET}"
   echo -e "  ${BOLD}Gzip           :${RESET} ${FEAT_GZIP}"
   echo -e "  ${BOLD}Static cache   :${RESET} ${FEAT_CACHE}"
-<<<<<<< HEAD
   if [[ "$FEAT_RATE_LIMIT" == "true" ]]; then
     echo -e "  ${BOLD}Rate limiting  :${RESET} ${FEAT_RATE_LIMIT} (${RATE_LIMIT_RPS}, burst ${RATE_LIMIT_BURST})"
   else
@@ -926,10 +911,6 @@ confirm_summary() {
   else
     echo -e "  ${BOLD}Conn limit     :${RESET} ${FEAT_CONN_LIMIT}"
   fi
-=======
-  echo -e "  ${BOLD}Rate limiting  :${RESET} ${FEAT_RATE_LIMIT}$([[ "$FEAT_RATE_LIMIT" == "true" ]] && echo " (${RATE_LIMIT_RPS}, burst ${RATE_LIMIT_BURST})")"
-  echo -e "  ${BOLD}Conn limit     :${RESET} ${FEAT_CONN_LIMIT}$([[ "$FEAT_CONN_LIMIT" == "true" ]] && echo " (max ${CONN_LIMIT_MAX}/IP)")"
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
   echo ""
   echo -e "  ${BOLD}── File upload ──────────────────────────────${RESET}"
   echo -e "  ${BOLD}Upload         :${RESET} ${FEAT_UPLOAD}"
@@ -943,7 +924,6 @@ confirm_summary() {
   echo -e "  ${BOLD}── Security ─────────────────────────────────${RESET}"
   echo -e "  ${BOLD}Sec headers    :${RESET} ${FEAT_SECURITY}  |  Hide version: ${FEAT_HIDE_VERSION}"
   echo -e "  ${BOLD}Block dotfiles :${RESET} ${FEAT_BLOCK_DOTFILES}  |  Sensitive types: ${FEAT_BLOCK_SENSITIVE}"
-<<<<<<< HEAD
   if [[ "$FEAT_LIMIT_METHODS" == "true" ]]; then
     echo -e "  ${BOLD}Limit methods  :${RESET} ${FEAT_LIMIT_METHODS} (${ALLOWED_METHODS})"
   else
@@ -956,12 +936,6 @@ confirm_summary() {
   else
     echo -e "  ${BOLD}IP restriction :${RESET} ${FEAT_IP_RESTRICT}"
   fi
-=======
-  echo -e "  ${BOLD}Limit methods  :${RESET} ${FEAT_LIMIT_METHODS}$([[ "$FEAT_LIMIT_METHODS" == "true" ]] && echo " (${ALLOWED_METHODS})")"
-  echo -e "  ${BOLD}Block bots     :${RESET} ${FEAT_BLOCK_BOTS}  |  Attacks: ${FEAT_BLOCK_ATTACKS}"
-  echo -e "  ${BOLD}XML-RPC block  :${RESET} ${FEAT_BLOCK_XMLRPC}  |  Buffer limits: ${FEAT_BUFFER_LIMITS}"
-  echo -e "  ${BOLD}IP restriction :${RESET} ${FEAT_IP_RESTRICT}$([[ "$FEAT_IP_RESTRICT" == "true" ]] && echo " (${RESTRICTED_PATH} → ${ALLOWED_IPS})")"
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
   divider
   ask_yes_no "Proceed with this configuration?" "y" || { echo "Aborted. No changes made."; exit 0; }
 }
@@ -971,6 +945,8 @@ emit_security_headers() {
   local pad="${1:-    }"
   [[ "$FEAT_SSL" == "true" && "$HSTS" == "true" ]] && \
     echo "${pad}add_header Strict-Transport-Security \"max-age=63072000; includeSubDomains; preload\" always;"
+  [[ "$FEAT_SSL" == "true" && "${FEAT_HTTP3:-false}" == "true" ]] && \
+    echo "${pad}add_header Alt-Svc 'h3=\":443\"; ma=86400' always;"
   if [[ "$FEAT_SECURITY" == "true" ]]; then
     local csp="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;"
     [[ "${SITE_TYPE:-}" == "proxy" ]] && \
@@ -1456,29 +1432,7 @@ OCSP
 
     emit_security_headers "    "
 
-<<<<<<< HEAD
-    # Advertise HTTP/3 (QUIC)
-    [[ "$FEAT_SSL" == "true" && "${FEAT_HTTP3:-false}" == "true" ]] && \
-      echo "    add_header Alt-Svc 'h3=\":443\"; ma=86400' always;"
-
-    # Security headers
-    [[ "$FEAT_SECURITY" == "true" ]] && cat <<'SECHDR'
-
-    add_header X-Frame-Options                   "SAMEORIGIN"                            always;
-    add_header X-Content-Type-Options            "nosniff"                               always;
-    add_header X-XSS-Protection                  "1; mode=block"                         always;
-    add_header Referrer-Policy                   "strict-origin-when-cross-origin"       always;
-    add_header Permissions-Policy                "camera=(), microphone=(), geolocation=()" always;
-    add_header Content-Security-Policy           "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:;" always;
-    add_header X-Permitted-Cross-Domain-Policies "none"                                  always;
-    add_header Cross-Origin-Opener-Policy        "same-origin"                           always;
-    add_header Cross-Origin-Embedder-Policy      "require-corp"                          always;
-SECHDR
-
-    # Bad bots
-=======
     # Bad bots & URI attack patterns (applies to all site types)
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
     [[ "$FEAT_BLOCK_BOTS" == "true" ]] && printf '\n    if ($bad_bot) { return 444; }\n'
     [[ "$FEAT_BLOCK_ATTACKS" == "true" ]] && cat <<'ATTACKS'
     if ($request_uri ~* "(union.*select|select.*from|insert.*into|drop.*table|exec\()") { return 403; }
@@ -1686,11 +1640,7 @@ issue_acmesh_cert() {
   _log INFO "$_issue_out"
   echo "$_issue_out" | tail -8
 
-<<<<<<< HEAD
   if [[ "$_issue_rc" -eq 0 || "$_issue_rc" -eq 2 ]]; then
-=======
-  if [[ "$_issue_rc" -eq 0 ]]; then
->>>>>>> 1d3fe45c03f40bf7aa8fe9bb93257a8d0fc787dd
     # Install/copy certs to a stable path that nginx references
     if ! "$ACMESH_BIN" --install-cert \
       -d "${DOMAIN}" \
