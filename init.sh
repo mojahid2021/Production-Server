@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ╔══════════════════════════════════════════════════════════════════════════════╗
 # ║  init.sh  —  Node.js Production Server Provisioning  v8.0.0                 ║
-# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS                                           ║
+# ║  Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Debian 11 / 12 / 13                   ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
 # ║  WHAT THIS DOES                                                              ║
 # ║  01. Preflight — root check, OS detection, SSH key validation                ║
 # ║  02. Creates deploy user with password + SSH key access                      ║
 # ║  03. SSH — password + key login; direct root SSH blocked                     ║
-# ║  04. Sudo — full root + targeted NOPASSWD (pm2, apt)                        ║
+# ║  04. Sudo — full root + targeted NOPASSWD (pm2)                             ║
 # ║  05. Shell profile — aliases, NVM, PM2 auto-complete                        ║
 # ║  06. Git — install and configure                                             ║
 # ║  07. NVM + Node.js installation                                              ║
@@ -20,6 +20,7 @@
 # ║  11. fail2ban — brute force SSH protection                                   ║
 # ║  12. UFW firewall                                                            ║
 # ║  13. Log rotation (PM2 logs)                                                 ║
+# ║  14. Automatic security updates (unattended-upgrades)                        ║
 # ║                                                                              ║
 # ╠══════════════════════════════════════════════════════════════════════════════╣
 # ║                                                                              ║
@@ -66,6 +67,7 @@ OPEN_EMAIL_PORTS=false
 CUSTOM_PORTS=""
 USER_PW=""    # captured (hidden) deploy-user password for informational/confirmation use
 ROOT_PW=""    # captured (hidden) root password for informational/confirmation use
+PKG_MGR=""    # set by check_dependencies(); used by _pkg_install and late-stage install helpers
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  COLORS
@@ -98,13 +100,15 @@ die()   { echo -e "\n  ${CROSS}  ${RED}${BOLD}FATAL: $*${R}\n" >&2; _log ERROR "
 
 section()     {
     echo ""
-    echo -e "  ${PRP}${BOLD}┌─[ ${CYN}Step $1 of 13${PRP} ]──${WHT} $2 ${PRP}${R}"
+    echo -e "  ${PRP}${BOLD}┌─[ ${CYN}Step $1 of 14${PRP} ]──${WHT} $2 ${PRP}${R}"
     echo -e "  ${PRP}${DIM}│${R}"
 }
 section_end() { echo -e "  ${PRP}${DIM}└${HR:0:60}${R}"; echo ""; }
 
 run() {
-    eval "$*" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+    local _rc=0
+    eval "$1" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || _rc=$?
+    return $_rc
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -118,7 +122,7 @@ show_banner() {
     printf  "  ${PRP}${BOLD}║${R}  ${CYN}${BOLD}%-72s${R}  ${PRP}${BOLD}║${R}\n" \
             "init.sh  --  Node.js Production Server Provisioner  v${SCRIPT_VERSION}"
     printf  "  ${PRP}${BOLD}║${R}  ${GRY}%-72s${R}  ${PRP}${BOLD}║${R}\n" \
-            "Ubuntu 20.04 / 22.04 / 24.04 LTS  ·  Git · NVM · Node.js · PM2 · Cockpit"
+            "Ubuntu 20.04+ / Debian 11+  ·  Git · NVM · Node.js · PM2 · Cockpit"
     echo -e "${PRP}${BOLD}  ╠${HR2}╣${R}"
     printf  "  ${PRP}${BOLD}║${R}  ${GRN}%-14s${R}  ${GRY}%-56s${R}  ${PRP}${BOLD}║${R}\n" \
             "Interactive" "sudo ./init.sh"
@@ -282,7 +286,7 @@ prompt_inputs() {
                 continue
             fi
             if ! [[ "$USERNAME" =~ ^[a-z][a-z0-9_-]{1,30}$ ]]; then
-                _warn "Invalid username — must start with a lowercase letter, max 31 chars."
+                _warn "Invalid username — must start with a lowercase letter, 2–31 chars total."
                 USERNAME=""
                 continue
             fi
@@ -346,19 +350,21 @@ prompt_inputs() {
     fi
 
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 3 — Node.js version
+    # STEP 3 — Node.js version  (skipped when --no-nvm)
     # ══════════════════════════════════════════════════════════════════════════
-    _step 3 5 "Node.js Version"
-    _hint "Which Node.js version to install via NVM."
-    _hint "Options: 18  20  22  lts/*     Recommended: 20"
-    _hint "Press Enter to accept the default: ${WHT}${NODE_VER}${GRY}"
-    echo -e "  ${PRP}${BOLD}│${R}"
-    _prompt && get_input && _node_input="$REPLY"
-    if [[ -n "$_node_input" ]]; then
-        NODE_VER="$_node_input"
+    if $INSTALL_NVM; then
+        _step 3 5 "Node.js Version"
+        _hint "Which Node.js version to install via NVM."
+        _hint "Options: 18  20  22  lts/*     Recommended: 20"
+        _hint "Press Enter to accept the default: ${WHT}${NODE_VER}${GRY}"
+        echo -e "  ${PRP}${BOLD}│${R}"
+        _prompt && get_input && _node_input="$REPLY"
+        if [[ -n "$_node_input" ]]; then
+            NODE_VER="$_node_input"
+        fi
+        _ok "Node.js version:  ${WHT}${BOLD}v${NODE_VER}${R}"
+        _step_end
     fi
-    _ok "Node.js version:  ${WHT}${BOLD}v${NODE_VER}${R}"
-    _step_end
 
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 4 — Additional Firewall Ports
@@ -582,7 +588,22 @@ preflight() {
     [[ $EUID -eq 0 ]] || die "Must run as root: sudo ./init.sh"
     ok "Running as root."
 
-    [[ -f /etc/os-release ]] && { source /etc/os-release; ok "OS: ${PRETTY_NAME:-Linux}"; }
+    if [[ -f /etc/os-release ]]; then
+        source /etc/os-release
+        OS_ID="${ID:-unknown}"
+        OS_VERSION_ID="${VERSION_ID:-}"
+        OS_CODENAME="${VERSION_CODENAME:-$(lsb_release -cs 2>/dev/null || echo "")}"
+        ok "OS: ${PRETTY_NAME:-Linux} (id=${OS_ID}, codename=${OS_CODENAME:-n/a})"
+        case "$OS_ID" in
+            ubuntu|debian)
+                ok "Detected supported distro: ${OS_ID}" ;;
+            *)
+                warn "Non-Ubuntu/Debian OS detected (${OS_ID}) — proceeding via package manager detection." ;;
+        esac
+    else
+        OS_ID="unknown"; OS_VERSION_ID=""; OS_CODENAME=""
+        warn "/etc/os-release not found — proceeding with generic Linux detection."
+    fi
 
     ok "Username: ${WHT}${BOLD}$USERNAME${R}"
 
@@ -603,11 +624,24 @@ preflight() {
 #  Called from preflight() before any other work is performed.
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+_pkg_install() {
+    local pkg_apt="$1" pkg_dnf="${2:-$1}" pkg_pac="${3:-$1}"
+    case "$PKG_MGR" in
+        apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt"  \
+                    2>&1 | grep -E '(Setting up|already installed)' || true ;;
+        dnf)    dnf     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
+        yum)    yum     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
+        pacman) pacman  -Sy --noconfirm "$pkg_pac" 2>&1 | grep -E '(installing|up to date)' || true ;;
+    esac
+}
+
 check_dependencies() {
     info "Checking required tools and libraries..."
 
+    # Ensure sbin directories are in PATH (Debian 'su' may omit /usr/sbin and /sbin)
+    export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
+
     # ── Detect package manager ───────────────────────────────────────────────
-    local PKG_MGR=""
     if   command -v apt-get &>/dev/null; then PKG_MGR="apt"
     elif command -v dnf     &>/dev/null; then PKG_MGR="dnf"
     elif command -v yum     &>/dev/null; then PKG_MGR="yum"
@@ -615,18 +649,6 @@ check_dependencies() {
     else die "No supported package manager found (apt/dnf/yum/pacman). Cannot auto-install dependencies."
     fi
     info "Package manager: ${PKG_MGR}"
-
-    # ── Helper: install a package ────────────────────────────────────────────
-    _pkg_install() {
-        local pkg_apt="$1" pkg_dnf="${2:-$1}" pkg_pac="${3:-$1}"
-        case "$PKG_MGR" in
-            apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt"  \
-                        2>&1 | grep -E '(Setting up|already installed)' || true ;;
-            dnf)    dnf     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-            yum)    yum     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-            pacman) pacman  -Sy --noconfirm "$pkg_pac" 2>&1 | grep -E '(installing|up to date)' || true ;;
-        esac
-    }
 
     # Run apt-get update once if using apt and packages are likely stale
     if [[ "$PKG_MGR" == "apt" ]]; then
@@ -754,6 +776,16 @@ check_dependencies() {
             || warn "logrotate not available — log rotation will rely on PM2 module only."
     fi
 
+    # ── 11b. sudo (not pre-installed on minimal Debian systems) ───────────────
+    if command -v sudo &>/dev/null && command -v visudo &>/dev/null; then
+        ok "sudo — ok"
+    else
+        info "sudo not found — installing (required for deploy user privilege management)..."
+        _pkg_install sudo sudo sudo
+        command -v sudo &>/dev/null && ok "sudo installed." \
+            || die "Failed to install sudo. Install it manually and re-run."
+    fi
+
     # ── 12. fail2ban (SSH brute-force protection — step 11) ──────────────────
     if command -v fail2ban-server &>/dev/null; then
         ok "fail2ban — ok"
@@ -762,6 +794,9 @@ check_dependencies() {
         _pkg_install fail2ban fail2ban fail2ban
         command -v fail2ban-server &>/dev/null && ok "fail2ban installed." \
             || warn "fail2ban not available — SSH brute-force protection will be skipped."
+    fi
+    if [[ "$PKG_MGR" == "apt" ]] && ! dpkg -s python3-systemd &>/dev/null; then
+        _pkg_install python3-systemd || true
     fi
 
     # ── 13. ufw (firewall — step 12) ─────────────────────────────────────────
@@ -777,9 +812,11 @@ check_dependencies() {
     # ── 14. Cockpit & Monitoring Prerequisites ───────────────────────────────
     if $SETUP_MON; then
         info "Checking monitoring prerequisites (Cockpit Web Console)..."
-        DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            apt-transport-https ca-certificates curl gnupg tar 2>/dev/null | \
-            grep -E '(Setting up|already installed)' || true
+        if [[ "$PKG_MGR" == "apt" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y \
+                apt-transport-https ca-certificates curl gnupg tar 2>/dev/null | \
+                grep -E '(Setting up|already installed)' || true
+        fi
         ok "Monitoring prerequisites satisfied."
     else
         info "Monitoring prerequisites — skipped (--no-mon)"
@@ -800,7 +837,7 @@ create_user() {
         if [[ -n "$CUSTOM_PASS" && "$CUSTOM_PASS" != "__KEEP__" ]]; then
             PASSWORD="$CUSTOM_PASS"
             local hashed
-            hashed=$(openssl passwd -6 "$PASSWORD") || die "Failed to hash password (openssl error)."
+            hashed=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash password (openssl error)."
             usermod -p "$hashed" "$USERNAME"
             ok "Password updated for '$USERNAME'."
         else
@@ -826,7 +863,7 @@ create_user() {
         ok "User '$USERNAME' created → /home/$USERNAME"
 
         local hashed
-        hashed=$(openssl passwd -6 "$PASSWORD") || die "Failed to hash password (openssl error)."
+        hashed=$(printf '%s' "$PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash password (openssl error)."
         [[ -n "$hashed" ]] || die "Password hash is empty — check openssl installation."
         usermod -p "$hashed" "$USERNAME"
         ok "Password set."
@@ -883,6 +920,20 @@ setup_ssh() {
             fi
         done
 
+        # On Debian 12+ / Ubuntu 22.04+, sshd_config.d/*.conf is included at the top
+        # of sshd_config (first-match-wins), so cloud-init snippets can override it.
+        if [[ -d /etc/ssh/sshd_config.d ]]; then
+            cat > /etc/ssh/sshd_config.d/00-init-hardening.conf <<'SSHDD'
+# Managed by init.sh — takes precedence over cloud-init snippets
+PasswordAuthentication yes
+PermitRootLogin no
+MaxAuthTries 4
+PermitEmptyPasswords no
+X11Forwarding no
+SSHDD
+            chmod 644 /etc/ssh/sshd_config.d/00-init-hardening.conf
+        fi
+
         systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
         ok "sshd: PasswordAuthentication=yes, PermitRootLogin=no, MaxAuthTries=4, X11Forwarding=no."
     fi
@@ -900,7 +951,7 @@ setup_ssh() {
 #  04 — SUDO
 #
 #  sudo -i / sudo su      → WITH sudo password  (root access)
-#  pm2, apt        → NO sudo password
+#  pm2             → NO sudo password
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 setup_sudo() {
@@ -924,15 +975,11 @@ $USERNAME ALL=(ALL:ALL) ALL
 
 
 # ── PM2 service — no password needed ─────────────────────────────────
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl start pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl stop pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl restart pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl status pm2-$USERNAME
-$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl enable pm2-$USERNAME
-
-# ── apt — no password needed ──────────────────────────────────────────
-$USERNAME ALL=(ALL) NOPASSWD: /usr/bin/apt-get
-$USERNAME ALL=(ALL) NOPASSWD: /usr/bin/apt
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl start pm2-$USERNAME, /usr/bin/systemctl start pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl stop pm2-$USERNAME, /usr/bin/systemctl stop pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl restart pm2-$USERNAME, /usr/bin/systemctl restart pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl status pm2-$USERNAME, /usr/bin/systemctl status pm2-$USERNAME
+$USERNAME ALL=(ALL) NOPASSWD: /bin/systemctl enable pm2-$USERNAME, /usr/bin/systemctl enable pm2-$USERNAME
 
 SUDOERS
         chmod 440 "$f"
@@ -941,7 +988,6 @@ SUDOERS
     ok "Sudoers written."
     ok "Full root:                 sudo -i  or  sudo su -        (root password required)"
     ok "pm2 service:               sudo systemctl restart pm2-$USERNAME  (NO password)"
-    ok "apt install:               sudo apt install <pkg>         (NO password)"
 
     section_end
 }
@@ -1046,9 +1092,9 @@ pm2_start_auto() {
     
     local script="$1"
     shift
-    
+
     # Extract app name from args or script
-    local app_name
+    local app_name prev=""
     for i in "$@"; do
         if [[ "$prev" == "--name" ]]; then
             app_name="$i"
@@ -1158,7 +1204,7 @@ install_git() {
     if command -v git &>/dev/null; then
         ok "Git already installed: $(git --version)"
     else
-        apt-get install -y git 2>&1 | tail -3 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+        _pkg_install git git git
         ok "Git installed."
     fi
 
@@ -1237,11 +1283,10 @@ install_pm2() {
 #  09 — MONITORING (Cockpit Web Console + Node.js PM2 GUI — 0 MB Idle RAM)
 #
 #  Pure Zero-Idle-RAM Architecture:
-#    A. Decommission Legacy & Redundant — purges Prometheus, Grafana, Loki, ClickHouse, node_exporter, VictoriaMetrics
-#    B. Compact journald          — caps disk storage to 150MB, RAM buffer to 30MB
-#    C. Cockpit Web Console       — web-based system management & logs (port 9090, 0 MB idle)
-#    D. PM2 Admin Bridge & GUI    — native Cockpit extension for PM2 Node.js apps (0 MB idle)
-#    E. Health checks & CLI       — server_status CLI overview & mon_tunnel
+#    A. Compact journald          — caps disk storage to 150MB, RAM buffer to 30MB
+#    B. Cockpit Web Console       — web-based system management & logs (port 9090, 0 MB idle)
+#    C. PM2 Admin Bridge & GUI    — native Cockpit extension for PM2 Node.js apps (0 MB idle)
+#    D. Health checks & CLI       — server_status CLI overview & mon_tunnel
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 setup_monitoring() {
@@ -1249,29 +1294,7 @@ setup_monitoring() {
 
     section "09" "Monitoring — Cockpit Web Console + Node.js PM2 GUI (0 MB Idle RAM)"
 
-    # ── A. Decommission Legacy & Redundant Monitoring Services ────────────────
-    local legacy_services=("grafana-server" "prometheus" "loki" "promtail" "clickhouse-server" "node_exporter" "victoriametrics")
-    local legacy_found=false
-    for svc in "${legacy_services[@]}"; do
-        if systemctl is-active --quiet "$svc" 2>/dev/null || systemctl is-enabled --quiet "$svc" 2>/dev/null; then
-            info "Stopping legacy/redundant monitoring service: $svc..."
-            systemctl disable --now "$svc" 2>/dev/null || true
-            legacy_found=true
-        fi
-    done
-    # Remove obsolete systemd units, binaries, and cron scripts
-    rm -f /etc/systemd/system/prometheus.service /etc/systemd/system/loki.service /etc/systemd/system/promtail.service /etc/systemd/system/node_exporter.service /etc/systemd/system/victoriametrics.service
-    rm -f /usr/local/bin/node_exporter /usr/local/bin/victoria-metrics /tmp/victoria-metrics.tar.gz
-    rm -f /etc/cron.d/pm2-clickhouse /usr/local/bin/pm2-logs-to-clickhouse.sh
-    # Reclaim disk space from legacy databases if present
-    rm -rf /var/lib/prometheus /var/lib/loki /etc/prometheus /etc/loki /etc/promtail /etc/grafana /var/lib/victoria-metrics /etc/victoriametrics 2>/dev/null || true
-    if id victoriametrics &>/dev/null; then userdel victoriametrics 2>/dev/null || true; fi
-    if $legacy_found; then
-        systemctl daemon-reload
-        ok "Legacy & redundant services decommissioned (reclaimed ~1.6GB+ RAM)."
-    fi
-
-    # ── B. Compact systemd-journald — cap RAM buffer & disk storage ──────────
+    # ── A. Compact systemd-journald — cap RAM buffer & disk storage ──────────
     info "Configuring compact systemd-journald (150MB disk cap, 30MB RAM buffer)..."
     mkdir -p /etc/systemd/journald.conf.d
     cat > /etc/systemd/journald.conf.d/00-compact.conf <<'JOURNALDCONF'
@@ -1286,7 +1309,7 @@ JOURNALDCONF
     systemctl restart systemd-journald 2>/dev/null || true
     ok "systemd-journald tuned: compressed, 150MB disk limit, 30MB RAM cap."
 
-    # ── C. Cockpit — Web-based System Management & Real-time Monitoring ───────
+    # ── B. Cockpit — Web-based System Management & Real-time Monitoring ───────
     info "Installing Cockpit web console (ultra-lean profile: core system & logs only)..."
     DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -1366,7 +1389,7 @@ COCKPITSOCK
     systemctl enable --now cockpit.socket 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
     ok "Cockpit web console enabled on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
 
-    # ── D. PM2 Bridge & Native Cockpit Extension (Node.js & PM2 GUI) ─────────
+    # ── C. PM2 Bridge & Native Cockpit Extension (Node.js & PM2 GUI) ─────────
     info "Installing Cockpit Node.js (PM2) GUI extension..."
 
     # 1. System-wide CLI bridge between Cockpit and PM2
@@ -1958,13 +1981,12 @@ MONTUNNEL
     chmod 755 /usr/local/bin/mon_tunnel
     ok "SSH tunnel helper installed → /usr/local/bin/mon_tunnel (or alias 'tunnel')"
 
-    # ── E. PM2 auto-logging & system logrotate ────────────────────────────────
+    # ── D. PM2 auto-logging & system logrotate ────────────────────────────────
     if $INSTALL_PM2; then
-        # 1. Clean up pm2-logrotate and pm2-prometheus-exporter (saves ~55MB RAM)
+        # 1. Clean up pm2-logrotate if present
         su - "$USERNAME" -c "
             export NVM_DIR=\"\$HOME/.nvm\"; source \"\$NVM_DIR/nvm.sh\"
             pm2 uninstall pm2-logrotate 2>/dev/null || true
-            pm2 uninstall pm2-prometheus-exporter 2>/dev/null || true
             pm2 save 2>/dev/null || true
         " 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
 
@@ -2080,7 +2102,7 @@ ECOSYSTEMTEMPLATE
         ok "PM2 ecosystem.config.js template created → ~/.pm2/ecosystem.template.js"
     fi
 
-    # ── F. Health Check — Verify Cockpit socket is active ─────────────────────
+    # ── E. Health Check — Verify Cockpit socket is active ─────────────────────
     info "Performing monitoring stack health checks..."
     if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
         ok "✓ Cockpit socket active (127.0.0.1:9090, 0 MB idle memory)"
@@ -2088,7 +2110,7 @@ ECOSYSTEMTEMPLATE
         warn "✗ Cockpit socket inactive — start with: systemctl start cockpit.socket"
     fi
 
-    # ── G. server_status — quick CLI overview script ──────────────────────────
+    # ── F. server_status — quick CLI overview script ──────────────────────────
     local deploy_user="$USERNAME"
     cat > "$STATUS_SCRIPT" <<STATUSSCRIPT
 #!/usr/bin/env bash
@@ -2341,19 +2363,24 @@ setup_fail2ban() {
 
     if ! command -v fail2ban-server &>/dev/null; then
         info "fail2ban not installed — installing now..."
-        apt-get install -y fail2ban 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+        _pkg_install fail2ban fail2ban fail2ban
         if ! command -v fail2ban-server &>/dev/null; then
-            warn "fail2ban installation failed — install manually: apt-get install -y fail2ban"
+            warn "fail2ban installation failed — install manually with your package manager"
             section_end; return
         fi
         ok "fail2ban installed."
+    fi
+
+    local f2b_source_line="backend  = systemd"
+    if [[ -f /var/log/auth.log ]]; then
+        f2b_source_line="logpath  = /var/log/auth.log"
     fi
 
     cat > "/etc/fail2ban/jail.d/node-provision.conf" <<F2B
 [sshd]
 enabled  = true
 port     = ssh
-logpath  = /var/log/auth.log
+${f2b_source_line}
 maxretry = 5
 findtime = 600
 bantime  = 3600
@@ -2472,6 +2499,37 @@ LOGROTATE
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#  14 — AUTOMATIC SECURITY UPDATES
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+setup_unattended_upgrades() {
+    section "14" "Automatic Security Updates"
+
+    if [[ "$PKG_MGR" != "apt" ]]; then
+        warn "unattended-upgrades is only supported on apt-based systems (skipped)."
+        section_end
+        return
+    fi
+
+    if ! dpkg -s unattended-upgrades &>/dev/null; then
+        info "Installing unattended-upgrades..."
+        _pkg_install unattended-upgrades
+    fi
+
+    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'AUTOUPG'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+AUTOUPG
+    chmod 644 /etc/apt/apt.conf.d/20auto-upgrades
+
+    systemctl enable --now unattended-upgrades 2>/dev/null || true
+    ok "unattended-upgrades enabled (daily security updates + weekly autoclean)."
+
+    section_end
+}
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  SERVER METADATA — shared canonical state for docker.sh and nginx.sh
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -2483,6 +2541,9 @@ DEPLOY_USER="${USERNAME}"
 DEPLOY_HOME="/home/${USERNAME}"
 NODE_VERSION="${NODE_VER}"
 PROVISION_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+OS_ID="${OS_ID:-unknown}"
+OS_VERSION_ID="${OS_VERSION_ID:-}"
+OS_CODENAME="${OS_CODENAME:-}"
 MONITORING="cockpit"
 COCKPIT_PORT="9090"
 DOCKER_METRICS_PORT="9323"
@@ -2496,7 +2557,7 @@ EOF
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-#  14 — SUMMARY
+#  15 — SUMMARY
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 print_summary() {
@@ -2522,6 +2583,7 @@ print_summary() {
     _row "SSH Access"     "Password + SSH Key  (both supported)"
     _row "Root Access"    "sudo -i  (direct root SSH disabled)"
     _row "Monitoring"     "Cockpit GUI :9090  (0 MB idle RAM)"
+    _row "Auto Updates"   "unattended-upgrades (daily security patches)"
 
     _sep
     if [[ -n "$PASSWORD" && "$PASSWORD" != "__KEEP__" ]]; then
@@ -2634,8 +2696,9 @@ main() {
     setup_fail2ban      # 11
     setup_firewall      # 12
     setup_logrotate     # 13
+    setup_unattended_upgrades # 14
     write_server_metadata # Saves canonical server config to /etc/production-server.conf
-    print_summary       # 14
+    print_summary       # 15
 
     _log INFO "=== Provisioning complete. User=$USERNAME ==="
 }

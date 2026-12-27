@@ -1,13 +1,13 @@
 # init.sh
 
 **Production Node.js Server Provisioner — v7.0.0**  
-Ubuntu 20.04 / 22.04 / 24.04 LTS
+Ubuntu 20.04 / 22.04 / 24.04 LTS · Debian 11 / 12 / 13
 
 ---
 
 ## What Is This?
 
-`init.sh` is a single bash script that turns a **blank Ubuntu server** into a **fully configured, production-ready Node.js hosting environment** — in one command, in under 10 minutes.
+`init.sh` is a single bash script that turns a **blank Ubuntu or Debian server** into a **fully configured, production-ready Node.js hosting environment** — in one command, in under 10 minutes.
 
 Without this script, setting up a server properly takes 3–5 hours and requires deep knowledge of Linux, SSH, Nginx, PM2, systemd, firewall configuration, and monitoring tools. This script handles all of it automatically, correctly, and consistently every time.
 
@@ -23,7 +23,7 @@ git clone → npm install → pm2 start → nginx_add_site
 
 | Requirement | Details |
 |---|---|
-| OS | Ubuntu 20.04, 22.04, or 24.04 LTS |
+| OS | Ubuntu 20.04, 22.04, 24.04 LTS or Debian 11, 12, 13 |
 | Access | Must run as root (`sudo`) |
 | Internet | Required (downloads NVM and Node.js) |
 | Fresh server | Recommended — works on existing servers too |
@@ -136,14 +136,14 @@ exit                          # step 3 — leave root, back to mojahid
 
 The deploy user has full root access when needed, plus passwordless shortcuts for the most common operations.
 
-> **Which password does `sudo` ask for?** By default sudo asks for the calling user's password, but this provisioning config changes that behavior for the deploy user: `sudo` will require the **root account's password** for authentication (except for commands explicitly listed as `NOPASSWD`, such as `apt` and certain `systemctl` operations).
+> **Which password does `sudo` ask for?** By default sudo asks for the calling user's password, but this provisioning config changes that behavior for the deploy user: `sudo` will require the **root account's password** for authentication (except for `pm2-<user>` systemd service commands explicitly listed as `NOPASSWD`).
 
 | Operation | Password needed? |
 |---|---|
 | `sudo -i` — become root | ✅ Yes |
 | `sudo su -` — switch to root | ✅ Yes |
 | Any general `sudo` command | ✅ Yes |
-| `sudo apt install <package>` | ❌ No |
+| `sudo apt install <package>` | ✅ Yes |
 | `sudo systemctl reload nginx` | ❌ No |
 | `sudo systemctl restart nginx` | ❌ No |
 | `sudo systemctl restart pm2-<user>` | ❌ No |
@@ -476,7 +476,13 @@ All rotated logs are compressed. PM2 is signalled to reopen its log files after 
 
 ---
 
-### 14. Hardened Shell Profile
+### 14. Automatic Security Updates
+
+On `apt`-based systems (Ubuntu/Debian), `unattended-upgrades` is installed and enabled via `/etc/apt/apt.conf.d/20auto-upgrades` to automatically apply daily security updates and weekly autoclean.
+
+---
+
+### 15. Hardened Shell Profile
 
 Every login session is configured with sane, secure defaults written to `~/.deploy_env` and sourced from `~/.bashrc`.
 
@@ -516,7 +522,7 @@ Every login session is configured with sane, secure defaults written to `~/.depl
 
 | Limitation | Explanation and workaround |
 |---|---|
-| **Ubuntu only** | Tested on Ubuntu 20.04, 22.04, 24.04. Other Debian-based distros may work but are not guaranteed |
+| **Ubuntu & Debian** | Supports Ubuntu 20.04, 22.04, 24.04 LTS and Debian 11, 12, 13 (auto-installs `sudo` and uses `systemd` fail2ban backend when `/var/log/auth.log` is absent) |
 | **Requires internet** | NVM and Node.js are downloaded during provisioning. Offline servers must use `--no-nvm` and `--no-mon` and install manually |
 | **One user per run** | Each run provisions one user. Run the script again with a different username to add another user |
 | **SSH password login is enabled** | More convenient but less secure than key-only. Add your public key with `-k` and consider disabling password auth in sshd after that |
