@@ -59,14 +59,15 @@ readonly PASS_LEN=16
 readonly SUDO_TIMEOUT=15
 readonly SYSCTL_CONF="/etc/sysctl.d/99-node-provision.conf"
 readonly STATUS_SCRIPT="/usr/local/bin/server_status"
-# Prompt behaviour: when true the script will ask for these passwords up-front.
-readonly REQUIRE_USER_PW=true
-readonly REQUIRE_ROOT_PW=true
+# Prompt behaviour / runtime state
 OPEN_NGINX_PORTS=false
 OPEN_EMAIL_PORTS=false
 CUSTOM_PORTS=""
-USER_PW=""    # captured (hidden) deploy-user password for informational/confirmation use
-ROOT_PW=""    # captured (hidden) root password for informational/confirmation use
+NODE_VER_SET=false
+PASS_WAS_AUTO=false
+USER_GROUP=""
+UFW_ACTIVE=false
+NON_INTERACTIVE=false
 PKG_MGR=""    # set by check_dependencies(); used by _pkg_install and late-stage install helpers
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -107,8 +108,51 @@ section_end() { echo -e "  ${PRP}${DIM}└${HR:0:60}${R}"; echo ""; }
 
 run() {
     local _rc=0
-    eval "$1" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || _rc=$?
+    "$@" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || _rc=$?
     return $_rc
+}
+
+validate_username() {
+    local u="$1"
+    if [[ -z "$u" ]]; then
+        return 1
+    fi
+    if [[ "$u" == "root" ]]; then
+        return 2
+    fi
+    if ! [[ "$u" =~ ^[a-z][a-z0-9_-]{1,30}$ ]]; then
+        return 3
+    fi
+    return 0
+}
+
+validate_node_ver() {
+    [[ "$1" =~ ^[a-zA-Z0-9./*_-]+$ ]]
+}
+
+validate_port_spec() {
+    [[ "$1" =~ ^[0-9]{1,5}(:[0-9]{1,5})?(/(tcp|udp))?$ ]]
+}
+
+validate_swappiness_args() {
+    if [[ -n "$SWAP_RAM_THRESHOLD" ]]; then
+        SWAP_RAM_THRESHOLD="${SWAP_RAM_THRESHOLD// /}"
+        SWAP_RAM_THRESHOLD="${SWAP_RAM_THRESHOLD//%/}"
+        if ! [[ "$SWAP_RAM_THRESHOLD" =~ ^[0-9]+$ ]] || (( SWAP_RAM_THRESHOLD < 1 || SWAP_RAM_THRESHOLD > 99 )); then
+            die "Invalid --swap-threshold '${SWAP_RAM_THRESHOLD}'. Use an integer from 1 to 99 (e.g., 90 or 90%)."
+        fi
+    fi
+    if [[ -n "$SWAPPINESS" ]]; then
+        SWAPPINESS="${SWAPPINESS// /}"
+        if ! [[ "$SWAPPINESS" =~ ^[0-9]+$ ]] || (( SWAPPINESS < 0 || SWAPPINESS > 100 )); then
+            die "Invalid --swappiness '${SWAPPINESS}'. Use an integer from 0 to 100 (e.g., 10)."
+        fi
+    fi
+    if [[ -n "$SWAPPINESS" && -z "$SWAP_RAM_THRESHOLD" ]]; then
+        SWAP_RAM_THRESHOLD=$(( 100 - SWAPPINESS ))
+    elif [[ -n "$SWAP_RAM_THRESHOLD" && -z "$SWAPPINESS" ]]; then
+        SWAPPINESS=$(( 100 - SWAP_RAM_THRESHOLD ))
+    fi
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -167,6 +211,7 @@ usage() {
         "    --no-pm2"   "Skip PM2 installation" \
         "    --no-fw"    "Skip UFW firewall configuration" \
         "    --no-mon"   "Skip Cockpit Web Console installation" \
+        "-y  --yes"      "Skip final confirmation prompt (non-interactive)" \
         "-h  --help"     "Show this help and exit"
     echo ""
     echo -e "  ${BOLD}${WHT}Examples${R}"
@@ -193,25 +238,59 @@ parse_args() {
     # Parse any flags that were passed
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            -u)               USERNAME="${2:?}";    shift 2 ;;
-            -p)               CUSTOM_PASS="${2:?}"; shift 2 ;;
-            -k)               SSH_PUBKEY="${2:?}";  shift 2 ;;
-            -n)               NODE_VER="${2:?}";    shift 2 ;;
-            --swap-size)      SWAP_SIZE="${2:?}";   shift 2 ;;
-            --swap-threshold) SWAP_RAM_THRESHOLD="${2:?}"; shift 2 ;;
-            --swappiness)     SWAPPINESS="${2:?}"; shift 2 ;;
+            -u)
+                [[ $# -ge 2 ]] || die "Option -u requires a username."
+                USERNAME="$2"; shift 2 ;;
+            -p)
+                [[ $# -ge 2 ]] || die "Option -p requires a password."
+                CUSTOM_PASS="$2"; shift 2 ;;
+            -k)
+                [[ $# -ge 2 ]] || die "Option -k requires a public key path."
+                SSH_PUBKEY="$2"; shift 2 ;;
+            -n)
+                [[ $# -ge 2 ]] || die "Option -n requires a Node.js version."
+                NODE_VER="$2"; NODE_VER_SET=true; shift 2 ;;
+            --swap-size)
+                [[ $# -ge 2 ]] || die "Option --swap-size requires a value."
+                SWAP_SIZE="$2"; shift 2 ;;
+            --swap-threshold)
+                [[ $# -ge 2 ]] || die "Option --swap-threshold requires a value."
+                SWAP_RAM_THRESHOLD="$2"; shift 2 ;;
+            --swappiness)
+                [[ $# -ge 2 ]] || die "Option --swappiness requires a value."
+                SWAPPINESS="$2"; shift 2 ;;
             --no-nvm)         INSTALL_NVM=false;    shift ;;
             --no-pm2)         INSTALL_PM2=false;    shift ;;
             --no-fw)          GEN_FW=false;         shift ;;
             --no-mon)         SETUP_MON=false;      shift ;;
+            -y|--yes)         NON_INTERACTIVE=true; shift ;;
             -h|--help)        usage ;;
             *)                die "Unknown option: '$1'. Use -h for help." ;;
         esac
     done
 
-    if [[ -n "$USERNAME" ]] && id "$USERNAME" &>/dev/null; then
-        IS_EXISTING_USER=true
+    if [[ -n "$USERNAME" ]]; then
+        local _uv_rc=0
+        validate_username "$USERNAME" || _uv_rc=$?
+        case $_uv_rc in
+            0) ;;
+            2) die "Refusing to provision 'root' as the deploy user. Choose a non-root username." ;;
+            *) die "Invalid username '$USERNAME'. Must start with a lowercase letter, 2–31 chars [a-z0-9_-]." ;;
+        esac
+        if id "$USERNAME" &>/dev/null; then
+            IS_EXISTING_USER=true
+        fi
     fi
+
+    if [[ -n "$CUSTOM_PASS" && ${#CUSTOM_PASS} -lt 8 ]]; then
+        die "Custom password provided via -p is too short (minimum 8 characters)."
+    fi
+
+    if $NODE_VER_SET && ! validate_node_ver "$NODE_VER"; then
+        die "Invalid Node.js version '${NODE_VER}'. Allowed characters: letters, digits, '.', '/', '*', '_', '-'."
+    fi
+
+    validate_swappiness_args
 }
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -227,9 +306,9 @@ get_input() {
     if [[ "${1:-}" == "-s" ]]; then silent=true; fi
 
     if [[ -e /dev/tty && -r /dev/tty ]]; then
-        if $silent; then read -rs REPLY </dev/tty; else read -r REPLY </dev/tty; fi
+        if $silent; then read -rs REPLY </dev/tty || REPLY=""; else read -r REPLY </dev/tty || REPLY=""; fi
     else
-        if $silent; then read -rs REPLY; else read -r REPLY; fi
+        if $silent; then read -rs REPLY || REPLY=""; else read -r REPLY || REPLY=""; fi
     fi
 }
 
@@ -285,7 +364,13 @@ prompt_inputs() {
                 _warn "Username cannot be empty. Please try again."
                 continue
             fi
-            if ! [[ "$USERNAME" =~ ^[a-z][a-z0-9_-]{1,30}$ ]]; then
+            local _uv_rc=0
+            validate_username "$USERNAME" || _uv_rc=$?
+            if [[ $_uv_rc -eq 2 ]]; then
+                _warn "Refusing to provision 'root' as the deploy user. Choose a non-root username."
+                USERNAME=""
+                continue
+            elif [[ $_uv_rc -ne 0 ]]; then
                 _warn "Invalid username — must start with a lowercase letter, 2–31 chars total."
                 USERNAME=""
                 continue
@@ -350,51 +435,93 @@ prompt_inputs() {
     fi
 
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 3 — Node.js version  (skipped when --no-nvm)
+    # STEP 3 — Node.js version  (skipped when --no-nvm or -n supplied)
     # ══════════════════════════════════════════════════════════════════════════
-    if $INSTALL_NVM; then
+    if $INSTALL_NVM && ! $NODE_VER_SET; then
         _step 3 5 "Node.js Version"
         _hint "Which Node.js version to install via NVM."
         _hint "Options: 18  20  22  lts/*     Recommended: 20"
         _hint "Press Enter to accept the default: ${WHT}${NODE_VER}${GRY}"
         echo -e "  ${PRP}${BOLD}│${R}"
-        _prompt && get_input && _node_input="$REPLY"
-        if [[ -n "$_node_input" ]]; then
-            NODE_VER="$_node_input"
-        fi
+        while true; do
+            _prompt && get_input && _node_input="$REPLY"
+            if [[ -z "$_node_input" ]]; then
+                break
+            elif validate_node_ver "$_node_input"; then
+                NODE_VER="$_node_input"
+                break
+            else
+                _warn "Invalid Node.js version '${_node_input}'. Use e.g. 18, 20, 22, lts/*."
+            fi
+        done
         _ok "Node.js version:  ${WHT}${BOLD}v${NODE_VER}${R}"
         _step_end
+    elif $INSTALL_NVM && $NODE_VER_SET; then
+        echo -e "  ${TICK}  ${GRY}Node.js version provided via flag:${R}  ${WHT}${BOLD}v${NODE_VER}${R}"
+        echo ""
     fi
 
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 4 — Additional Firewall Ports
+    # STEP 4 — Additional Firewall Ports  (skipped when --no-fw)
     # ══════════════════════════════════════════════════════════════════════════
-    _step 4 5 "Additional Firewall Ports"
-    _hint "By default, only SSH port is open. Choose additional services to allow."
-    _hint "Options: nginx (80/443), email (SMTP/IMAP/POP3), custom ports, or combinations."
-    _hint "Examples: 'nginx', 'email', 'custom', 'both', 'all', or press Enter for SSH only."
-    echo -e "  ${PRP}${BOLD}│${R}"
-    _prompt && get_input && _ports_input="$REPLY"
-    case "${_ports_input,,}" in
-        nginx|n) OPEN_NGINX_PORTS=true; _ok "Nginx ports (80/443) will be opened." ;;
-        email|e) OPEN_EMAIL_PORTS=true; _ok "Email ports (25,465,587,143,993,110,995) will be opened." ;;
-        custom|c) 
-            printf "  ${PRP}${BOLD}│${R}  ${CYN}${BOLD}❯${R}  ${WHT}Custom ports${R}  ${GRY}(comma-separated, e.g., 3000/tcp,8080/udp):${R}  "
-            get_input && CUSTOM_PORTS="$REPLY"
-            if [[ -n "$CUSTOM_PORTS" ]]; then
-                _ok "Custom ports will be opened: $CUSTOM_PORTS"
-            else
-                _warn "No custom ports specified."
-            fi
-            ;;
-        both|b) OPEN_NGINX_PORTS=true; OPEN_EMAIL_PORTS=true; _ok "Nginx and Email ports will be opened." ;;
-        all|a) OPEN_NGINX_PORTS=true; OPEN_EMAIL_PORTS=true; 
-            printf "  ${PRP}${BOLD}│${R}  ${CYN}${BOLD}❯${R}  ${WHT}Additional custom ports${R}  ${GRY}(optional, comma-separated):${R}  "
-            get_input && CUSTOM_PORTS="$REPLY"
-            _ok "All standard ports + custom will be opened." ;;
-        *) _ok "No additional ports — only SSH will be open." ;;
-    esac
-    _step_end
+    if $GEN_FW; then
+        _step 4 5 "Additional Firewall Ports"
+        _hint "By default, only SSH port is open. Choose additional services to allow."
+        _hint "Options: nginx (80/443), email (SMTP/IMAP/POP3), custom ports, or combinations."
+        _hint "Examples: 'nginx', 'email', 'custom', 'both', 'all', or press Enter for SSH only."
+        echo -e "  ${PRP}${BOLD}│${R}"
+        _prompt && get_input && _ports_input="$REPLY"
+        case "${_ports_input,,}" in
+            nginx|n) OPEN_NGINX_PORTS=true; _ok "Nginx ports (80/443) will be opened." ;;
+            email|e) OPEN_EMAIL_PORTS=true; _ok "Email ports (25,465,587,143,993,110,995) will be opened." ;;
+            custom|c)
+                printf "  ${PRP}${BOLD}│${R}  ${CYN}${BOLD}❯${R}  ${WHT}Custom ports${R}  ${GRY}(comma-separated, e.g., 3000/tcp,8080/udp):${R}  "
+                get_input && _raw_ports="$REPLY"
+                local _valid_ports=() _p=""
+                IFS=',' read -ra _raw_arr <<< "$_raw_ports"
+                for _p in "${_raw_arr[@]}"; do
+                    _p=$(echo "$_p" | xargs)
+                    [[ -z "$_p" ]] && continue
+                    if validate_port_spec "$_p"; then
+                        _valid_ports+=("$_p")
+                    else
+                        _warn "Skipping invalid port spec: '$_p'"
+                    fi
+                done
+                if (( ${#_valid_ports[@]} > 0 )); then
+                    CUSTOM_PORTS=$(IFS=','; echo "${_valid_ports[*]}")
+                    _ok "Custom ports will be opened: $CUSTOM_PORTS"
+                else
+                    _warn "No valid custom ports specified."
+                fi
+                ;;
+            both|b) OPEN_NGINX_PORTS=true; OPEN_EMAIL_PORTS=true; _ok "Nginx and Email ports will be opened." ;;
+            all|a)
+                OPEN_NGINX_PORTS=true; OPEN_EMAIL_PORTS=true
+                printf "  ${PRP}${BOLD}│${R}  ${CYN}${BOLD}❯${R}  ${WHT}Additional custom ports${R}  ${GRY}(optional, comma-separated):${R}  "
+                get_input && _raw_ports="$REPLY"
+                local _valid_ports=() _p=""
+                IFS=',' read -ra _raw_arr <<< "$_raw_ports"
+                for _p in "${_raw_arr[@]}"; do
+                    _p=$(echo "$_p" | xargs)
+                    [[ -z "$_p" ]] && continue
+                    if validate_port_spec "$_p"; then
+                        _valid_ports+=("$_p")
+                    else
+                        _warn "Skipping invalid port spec: '$_p'"
+                    fi
+                done
+                if (( ${#_valid_ports[@]} > 0 )); then
+                    CUSTOM_PORTS=$(IFS=','; echo "${_valid_ports[*]}")
+                    _ok "Nginx, Email, and custom ports ($CUSTOM_PORTS) will be opened."
+                else
+                    _ok "Nginx and Email ports will be opened."
+                fi
+                ;;
+            *) _ok "No additional ports — only SSH will be open." ;;
+        esac
+        _step_end
+    fi
 
     # ══════════════════════════════════════════════════════════════════════════
     # STEP 5 — Memory Cushion & Swap Configuration
@@ -443,8 +570,10 @@ prompt_inputs() {
         fi
     fi
 
+    local _swap_box_open=false
     if [[ -z "$SWAP_SIZE" ]]; then
         _step 5 5 "Memory Cushion & Swap Allocation"
+        _swap_box_open=true
         _hint "Physical RAM:   ${WHT}${mem_total_mb} MB (${mem_total_gb} GB)${GRY}"
         if (( swap_total_mb > 0 )); then
             _hint "Existing Swap:  ${WHT}${existing_swap_summary}${GRY} — ${swap_used_mb} MB currently in use"
@@ -452,7 +581,7 @@ prompt_inputs() {
             _hint "Existing Swap:  ${YLW}${existing_swap_summary}${GRY}"
         fi
         _hint "Suggestion:     ${GRN}${suggested_swap}${GRY} (${suggested_reason})"
-        _hint "Options:        e.g., '2G', '1G', '4G', 'keep' (keep existing), or '0' (disable swap)"
+        _hint "Options:        e.g., '2G', '1G', '4G', 'keep' (keep existing), or '0'/'none' (skip swapfile)"
         _hint "Press Enter to accept suggestion: ${WHT}${suggested_swap}${GRY}"
         echo -e "  ${PRP}${BOLD}│${R}"
         _prompt && get_input && _swap_input="$REPLY"
@@ -468,15 +597,21 @@ prompt_inputs() {
         echo -e "  ${TICK}  ${GRY}Swap size provided via flag:${R}  ${WHT}${BOLD}${SWAP_SIZE}${R}"
     fi
 
-    # Swap Activation Trigger / RAM threshold
+    # Swap Activation Preference / Kernel Swappiness
+    local _swap_lc="${SWAP_SIZE,,}"
     if [[ -z "$SWAP_RAM_THRESHOLD" && -z "$SWAPPINESS" ]]; then
-        if [[ "$SWAP_SIZE" != "0" && "$SWAP_SIZE" != "none" ]]; then
-            echo -e "  ${PRP}${BOLD}│${R}"
-            _hint "Physical RAM Trigger (Kernel Swappiness):"
-            _hint "Choose at what % of physical RAM usage swap becomes active:"
-            _hint "  • 90%  [Recommended] (swappiness=10) — Maximize fast RAM; swap only when RAM reaches 90%"
-            _hint "  • 95%  [Aggressive]  (swappiness=5)  — Maximum RAM utilization; swap purely as emergency OOM fallback"
-            _hint "  • 80%  [Conservative](swappiness=20) — Begin gentle paging earlier for memory-constrained instances"
+        if [[ "$_swap_lc" != "0" && "$_swap_lc" != "none" && "$_swap_lc" != "skip" ]]; then
+            if ! $_swap_box_open; then
+                _step 5 5 "Swap Preference (vm.swappiness)"
+                _swap_box_open=true
+            else
+                echo -e "  ${PRP}${BOLD}│${R}"
+            fi
+            _hint "Kernel Swappiness Preference (vm.swappiness, 0–100):"
+            _hint "Controls how eagerly the kernel prefers swap vs. keeping pages in RAM (not a hard % threshold):"
+            _hint "  • 90%  [Recommended] (swappiness=10) — Strongly prefer RAM; swap mostly under pressure"
+            _hint "  • 95%  [Aggressive]  (swappiness=5)  — Maximum RAM preference; swap as OOM cushion"
+            _hint "  • 80%  [Conservative](swappiness=20) — Slightly earlier paging on memory-constrained hosts"
             _hint "Press Enter to accept recommended: ${WHT}90%${GRY} (vm.swappiness=10)"
             echo -e "  ${PRP}${BOLD}│${R}"
             _prompt && get_input && _thresh_input="$REPLY"
@@ -489,28 +624,41 @@ prompt_inputs() {
                 SWAP_RAM_THRESHOLD=90
                 SWAPPINESS=10
             fi
-            _ok "Swap trigger:    ${WHT}${BOLD}Activates at ${SWAP_RAM_THRESHOLD}% RAM usage${R} ${GRY}(vm.swappiness=${SWAPPINESS})${R}"
+            _ok "Swap preference: ${WHT}${BOLD}vm.swappiness=${SWAPPINESS}${R} ${GRY}(target RAM preference ~${SWAP_RAM_THRESHOLD}%)${R}"
         else
             SWAP_RAM_THRESHOLD="N/A"
             SWAPPINESS=10
         fi
-        _step_end
     else
-        # Resolved via flags
-        if [[ -n "$SWAPPINESS" ]]; then
-            SWAP_RAM_THRESHOLD=$(( 100 - SWAPPINESS ))
-        elif [[ -n "$SWAP_RAM_THRESHOLD" ]]; then
-            SWAPPINESS=$(( 100 - SWAP_RAM_THRESHOLD ))
+        validate_swappiness_args
+        if $_swap_box_open; then
+            _ok "Swap preference: ${WHT}${BOLD}vm.swappiness=${SWAPPINESS}${R} ${GRY}(target RAM preference ~${SWAP_RAM_THRESHOLD}%)${R}"
         else
-            SWAP_RAM_THRESHOLD=90
-            SWAPPINESS=10
+            echo -e "  ${TICK}  ${GRY}Swap preference:${R}  ${WHT}vm.swappiness=${SWAPPINESS}${R} ${GRY}(target RAM preference ~${SWAP_RAM_THRESHOLD}%)${R}"
         fi
-        echo -e "  ${TICK}  ${GRY}Swap trigger:${R}  ${WHT}Activates at ${SWAP_RAM_THRESHOLD}% RAM (swappiness=${SWAPPINESS})${R}"
+    fi
+    if $_swap_box_open; then
+        _step_end
     fi
 
     # ══════════════════════════════════════════════════════════════════════════
     # CONFIRMATION SUMMARY
     # ══════════════════════════════════════════════════════════════════════════
+    local _swap_trigger_label
+    if [[ "$SWAP_RAM_THRESHOLD" == "N/A" ]]; then
+        _swap_trigger_label="Skipped (vm.swappiness=${SWAPPINESS})"
+    else
+        _swap_trigger_label="vm.swappiness=${SWAPPINESS} (target RAM preference ~${SWAP_RAM_THRESHOLD}%)"
+    fi
+    local _fw_ports_label="SSH"
+    if $GEN_FW; then
+        [[ "$OPEN_NGINX_PORTS" == true ]] && _fw_ports_label="${_fw_ports_label} + Nginx"
+        [[ "$OPEN_EMAIL_PORTS" == true ]] && _fw_ports_label="${_fw_ports_label} + Email"
+        [[ -n "$CUSTOM_PORTS" ]] && _fw_ports_label="${_fw_ports_label} + Custom"
+    else
+        _fw_ports_label="skipped (--no-fw)"
+    fi
+
     echo ""
     echo -e "${PRP}${BOLD}  ╔${HR2}╗${R}"
     printf  "  ${PRP}${BOLD}║${R}  ${WHT}${BOLD}%-72s${R}  ${PRP}${BOLD}║${R}\n" \
@@ -525,56 +673,35 @@ prompt_inputs() {
     else
         _conf_row "Password"     "$([ -n "$CUSTOM_PASS" ] && echo "custom (hidden)" || echo "will be auto-generated")"
     fi
-    _conf_row "Node.js"      "v${NODE_VER}  (via NVM ${NVM_VERSION})"
-    _conf_row "NVM"          "$(  $INSTALL_NVM && echo "install" || echo "skip (--no-nvm)")"
-    _conf_row "PM2"          "$(  $INSTALL_PM2 && echo "install" || echo "skip (--no-pm2)")"
+    if $INSTALL_NVM; then
+        _conf_row "Node.js"  "v${NODE_VER}  (via NVM ${NVM_VERSION})"
+        _conf_row "NVM"      "install"
+    else
+        _conf_row "Node.js"  "skip (--no-nvm)"
+        _conf_row "NVM"      "skip (--no-nvm)"
+    fi
+    _conf_row "PM2"          "$( ( $INSTALL_PM2 && $INSTALL_NVM ) && echo "install" || echo "skip" )"
     _conf_row "Swap Cushion" "$SWAP_SIZE"
-    _conf_row "Swap Trigger" "Activates at ${SWAP_RAM_THRESHOLD}% RAM (swappiness=${SWAPPINESS})"
+    _conf_row "Swappiness"   "$_swap_trigger_label"
     _conf_row "UFW"          "$(  $GEN_FW      && echo "configure" || echo "skip (--no-fw)")"
-    _conf_row "Firewall"     "SSH + $( [[ "$OPEN_NGINX_PORTS" == true ]] && echo "Nginx " ; [[ "$OPEN_EMAIL_PORTS" == true ]] && echo "Email " ; [[ -n "$CUSTOM_PORTS" ]] && echo "Custom " ; echo "")"
+    _conf_row "Firewall"     "$_fw_ports_label"
     _conf_row "Monitoring"   "$( $SETUP_MON   && echo "Cockpit, Node.js PM2 GUI, Journald (0 MB idle)" || echo "skip (--no-mon)")"
     echo -e "${PRP}${BOLD}  ╚${HR2}╝${R}"
     echo ""
 
-    while true; do
-        printf "  ${CYN}${BOLD}❯${R}  ${WHT}Proceed with provisioning?${R}  ${GRY}[${R}${GRN}y${R}${GRY}/n, Enter = yes]${R}  "
-        get_input && _confirm="$REPLY"
-        case "${_confirm,,}" in
-            y|yes) echo -e "\n  ${TICK}  ${GRN}Starting provisioning…${R}\n"; break ;;
-            n|no)  echo -e "\n  ${WARN_IC}  ${YLW}Aborted by user. No changes were made.${R}\n"; exit 0 ;;
-            "")    echo -e "\n  ${TICK}  ${GRN}Starting provisioning…${R}\n"; break ;;  # Enter = yes
-            *)     echo -e "  ${GRY}  Please type ${WHT}y${GRY} to proceed or ${WHT}n${GRY} to cancel.${R}" ;;
-        esac
-    done
-
-    # Optional: capture passwords for later stages (informational only)
-    if [[ "${REQUIRE_USER_PW}" == true ]]; then
-        echo -e "  ${GRY}${HR:0:60}${R}"
-        echo -e "  ${GRY}  Optional: capture passwords now for confirmation prompts later.${R}"
-        echo -e "  ${GRY}  Press Enter to skip any of these — they are not required.${R}"
-        echo -e "  ${GRY}${HR:0:60}${R}"
-        echo ""
-        printf "  ${CYN}${BOLD}❯${R}  ${WHT}Deploy-user password${R}  ${GRY}(hidden, Enter to skip):${R}  "
-        get_input -s && USER_PW="$REPLY"
-        echo ""
-        if [[ -n "$USER_PW" ]]; then
-            echo -e "  ${TICK}  Deploy-user password captured."
-        else
-            echo -e "  ${GRY}  Skipped — will auto-generate or prompt if needed.${R}"
-        fi
-        echo ""
-    fi
-
-    if [[ "${REQUIRE_ROOT_PW}" == true ]]; then
-        printf "  ${CYN}${BOLD}❯${R}  ${WHT}Root / sudo password${R}  ${GRY}(hidden, Enter to skip):${R}  "
-        get_input -s && ROOT_PW="$REPLY"
-        echo ""
-        if [[ -n "$ROOT_PW" ]]; then
-            echo -e "  ${TICK}  Root password captured."
-        else
-            echo -e "  ${GRY}  Skipped — you may be prompted later if needed.${R}"
-        fi
-        echo ""
+    if $NON_INTERACTIVE; then
+        echo -e "  ${TICK}  ${GRN}Non-interactive mode (-y) — starting provisioning…${R}\n"
+    else
+        while true; do
+            printf "  ${CYN}${BOLD}❯${R}  ${WHT}Proceed with provisioning?${R}  ${GRY}[${R}${GRN}y${R}${GRY}/n, Enter = yes]${R}  "
+            get_input && _confirm="$REPLY"
+            case "${_confirm,,}" in
+                y|yes) echo -e "\n  ${TICK}  ${GRN}Starting provisioning…${R}\n"; break ;;
+                n|no)  echo -e "\n  ${WARN_IC}  ${YLW}Aborted by user. No changes were made.${R}\n"; exit 0 ;;
+                "")    echo -e "\n  ${TICK}  ${GRN}Starting provisioning…${R}\n"; break ;;  # Enter = yes
+                *)     echo -e "  ${GRY}  Please type ${WHT}y${GRY} to proceed or ${WHT}n${GRY} to cancel.${R}" ;;
+            esac
+        done
     fi
 }
 
@@ -626,13 +753,29 @@ preflight() {
 
 _pkg_install() {
     local pkg_apt="$1" pkg_dnf="${2:-$1}" pkg_pac="${3:-$1}"
+    local _out="" _rc=0
     case "$PKG_MGR" in
-        apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt"  \
-                    2>&1 | grep -E '(Setting up|already installed)' || true ;;
-        dnf)    dnf     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-        yum)    yum     install -y "$pkg_dnf"  2>&1 | grep -E '(Installed|already)' || true ;;
-        pacman) pacman  -Sy --noconfirm "$pkg_pac" 2>&1 | grep -E '(installing|up to date)' || true ;;
+        apt)
+            _out=$(DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg_apt" 2>&1) || _rc=$?
+            printf '%s\n' "$_out" | grep -E '(Setting up|already installed)' || true
+            ;;
+        dnf)
+            _out=$(dnf install -y "$pkg_dnf" 2>&1) || _rc=$?
+            printf '%s\n' "$_out" | grep -E '(Installed|already)' || true
+            ;;
+        yum)
+            _out=$(yum install -y "$pkg_dnf" 2>&1) || _rc=$?
+            printf '%s\n' "$_out" | grep -E '(Installed|already)' || true
+            ;;
+        pacman)
+            _out=$(pacman -Sy --noconfirm "$pkg_pac" 2>&1) || _rc=$?
+            printf '%s\n' "$_out" | grep -E '(installing|up to date)' || true
+            ;;
+        *)
+            return 1
+            ;;
     esac
+    return $_rc
 }
 
 check_dependencies() {
@@ -723,35 +866,44 @@ check_dependencies() {
     else
         warn "cron not found — installing..."
         case "$PKG_MGR" in
-            apt)    apt-get install -y cron && systemctl enable cron  2>/dev/null || true ;;
+            apt)     DEBIAN_FRONTEND=noninteractive apt-get install -y cron && systemctl enable cron  2>/dev/null || true ;;
             dnf|yum) ${PKG_MGR} install -y cronie && systemctl enable crond 2>/dev/null || true ;;
-            pacman) pacman -Sy --noconfirm cronie && systemctl enable cronie 2>/dev/null || true ;;
+            pacman)  pacman -Sy --noconfirm cronie && systemctl enable cronie 2>/dev/null || true ;;
         esac
         command -v crontab &>/dev/null && ok "cron installed." \
             || warn "Could not install cron — some scheduled tasks may not run automatically."
     fi
 
-    # ── 8. coreutils: awk, grep, sed, cut, date, tee, sort ───────────────────
+    # ── 8. Standard CLI tools: coreutils, awk, grep, sed ─────────────────────
     local core_ok=true
+    local _missing_tools=()
     for _tool in awk grep sed cut date tee sort; do
         if ! command -v "$_tool" &>/dev/null; then
-            warn "Missing coreutil: ${_tool}"
+            warn "Missing tool: ${_tool}"
             core_ok=false
+            _missing_tools+=("$_tool")
         fi
     done
     if $core_ok; then
-        ok "coreutils (awk, grep, sed, cut, date, tee, sort) — ok"
+        ok "coreutils + text tools (awk, grep, sed, cut, date, tee, sort) — ok"
     else
-        warn "Some coreutils missing — installing..."
-        _pkg_install coreutils coreutils coreutils
+        warn "Some standard tools missing — installing..."
+        for _tool in "${_missing_tools[@]}"; do
+            case "$_tool" in
+                awk)  _pkg_install gawk gawk gawk || _pkg_install mawk gawk gawk || true ;;
+                grep) _pkg_install grep grep grep || true ;;
+                sed)  _pkg_install sed sed sed || true ;;
+                *)    _pkg_install coreutils coreutils coreutils || true ;;
+            esac
+        done
     fi
 
     # ── 9. mktemp (used for temp files throughout the script) ────────────────
     if command -v mktemp &>/dev/null; then
         ok "mktemp — ok"
     else
-        warn "mktemp not found — installing util-linux..."
-        _pkg_install util-linux util-linux util-linux
+        warn "mktemp not found — installing coreutils..."
+        _pkg_install coreutils coreutils coreutils || true
         command -v mktemp &>/dev/null && ok "mktemp installed." \
             || warn "mktemp not available — some temp-file operations may fail."
     fi
@@ -834,6 +986,7 @@ create_user() {
 
     if id "$USERNAME" &>/dev/null; then
         ok "User '$USERNAME' already exists — preserving account and existing files."
+        USER_GROUP=$(id -gn "$USERNAME")
         if [[ -n "$CUSTOM_PASS" && "$CUSTOM_PASS" != "__KEEP__" ]]; then
             PASSWORD="$CUSTOM_PASS"
             local hashed
@@ -844,22 +997,29 @@ create_user() {
             ok "Existing password for '$USERNAME' retained."
         fi
         usermod -s /bin/bash "$USERNAME" 2>/dev/null || true
-        mkdir -p "/home/$USERNAME"
-        chown "$USERNAME:$USERNAME" "/home/$USERNAME"
-        chmod 755 "/home/$USERNAME"
+        if [[ ! -d "/home/$USERNAME" ]]; then
+            mkdir -p "/home/$USERNAME"
+            chown "$USERNAME:$USER_GROUP" "/home/$USERNAME"
+            chmod 750 "/home/$USERNAME"
+        fi
     else
         if [[ -n "$CUSTOM_PASS" && "$CUSTOM_PASS" != "__KEEP__" ]]; then
             PASSWORD="$CUSTOM_PASS"
+            PASS_WAS_AUTO=false
             ok "Using custom password."
         else
-            PASSWORD=$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9!@#_+-' | head -c "$PASS_LEN")
+            local _rand_raw _rand_filtered
+            _rand_raw=$(openssl rand -base64 48)
+            _rand_filtered=$(printf '%s' "$_rand_raw" | tr -dc 'A-Za-z0-9!@#_+-')
+            PASSWORD="${_rand_filtered:0:$PASS_LEN}"
+            PASS_WAS_AUTO=true
             ok "Password auto-generated (${PASS_LEN} chars)."
         fi
 
-        getent group "$USERNAME" &>/dev/null || run "groupadd '$USERNAME'"
+        getent group "$USERNAME" &>/dev/null || run groupadd "$USERNAME"
+        USER_GROUP="$USERNAME"
 
-        local cmd="useradd --gid '$USERNAME' --shell /bin/bash --comment 'Deploy $USERNAME' --create-home --home-dir '/home/$USERNAME' '$USERNAME'"
-        run "$cmd"
+        run useradd --gid "$USER_GROUP" --shell /bin/bash --comment "Deploy $USERNAME" --create-home --home-dir "/home/$USERNAME" "$USERNAME"
         ok "User '$USERNAME' created → /home/$USERNAME"
 
         local hashed
@@ -876,53 +1036,71 @@ create_user() {
 #  03 — SSH (PASSWORD + KEY)
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+detect_ssh_port() {
+    local detected=""
+    if command -v sshd &>/dev/null; then
+        detected=$(sshd -T 2>/dev/null | awk '/^port / {print $2; exit}' || true)
+    fi
+    if [[ -z "$detected" || ! "$detected" =~ ^[0-9]+$ ]]; then
+        # Scan sshd_config.d/*.conf first (first-match-wins include order), then sshd_config
+        local _files=()
+        if [[ -d /etc/ssh/sshd_config.d ]]; then
+            shopt -s nullglob
+            _files+=(/etc/ssh/sshd_config.d/*.conf)
+            shopt -u nullglob
+        fi
+        [[ -f /etc/ssh/sshd_config ]] && _files+=(/etc/ssh/sshd_config)
+        if (( ${#_files[@]} > 0 )); then
+            detected=$(awk 'BEGIN{IGNORECASE=1} /^[[:space:]]*port[[:space:]]+[0-9]+/ {print $2; exit}' "${_files[@]}" 2>/dev/null || true)
+        fi
+    fi
+    if [[ -n "$detected" && "$detected" =~ ^[0-9]+$ ]]; then
+        printf '%s' "$detected"
+    else
+        printf '22'
+    fi
+}
+
 setup_ssh() {
     section "03" "SSH — Password + Key Auth"
 
+    local ugroup="${USER_GROUP:-$(id -gn "$USERNAME")}"
+
     mkdir -p "/home/$USERNAME/.ssh"
     chmod 700 "/home/$USERNAME/.ssh"
-    chown "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
+    chown "$USERNAME:$ugroup" "/home/$USERNAME/.ssh"
     ok ".ssh directory ready (mode 700)."
 
     if [[ -n "$SSH_PUBKEY" ]]; then
         local auth_keys="/home/$USERNAME/.ssh/authorized_keys"
-        cat "$SSH_PUBKEY" >> "$auth_keys"
+        touch "$auth_keys"
+        local _added=0 _line=""
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            [[ -z "$_line" ]] && continue
+            if ! grep -qxF "$_line" "$auth_keys" 2>/dev/null; then
+                printf '%s\n' "$_line" >> "$auth_keys"
+                (( _added++ )) || true
+            fi
+        done < "$SSH_PUBKEY"
         chmod 600 "$auth_keys"
-        chown "$USERNAME:$USERNAME" "$auth_keys"
-        ok "SSH public key installed."
+        chown "$USERNAME:$ugroup" "$auth_keys"
+        if (( _added > 0 )); then
+            ok "SSH public key installed (${_added} key(s) added)."
+        else
+            ok "SSH public key already present in authorized_keys."
+        fi
     fi
 
     local sshd_conf="/etc/ssh/sshd_config"
     if [[ -f "$sshd_conf" ]]; then
-        # Enable password auth for the deploy user
-        sed -i 's/^\s*PasswordAuthentication\s\+no/PasswordAuthentication yes/' "$sshd_conf" 2>/dev/null || true
-        grep -qiE '^\s*PasswordAuthentication\s+yes' "$sshd_conf" \
-            || echo "PasswordAuthentication yes" >> "$sshd_conf"
-
-        # BLOCK root SSH login entirely.
-        # The correct workflow is:
-        #   ssh mojahid@server  →  sudo -i  (becomes root with audit trail)
-        # Direct root SSH is disabled — no audit trail, no accountability.
-        sed -i 's/^\s*PermitRootLogin\s\+yes/PermitRootLogin no/' "$sshd_conf" 2>/dev/null || true
-        if grep -qiE '^\s*PermitRootLogin' "$sshd_conf" 2>/dev/null; then
-            sed -i 's/^\s*PermitRootLogin.*/PermitRootLogin no/' "$sshd_conf"
-        else
-            echo "PermitRootLogin no" >> "$sshd_conf"
+        local _uses_include=false
+        if [[ -d /etc/ssh/sshd_config.d ]] && grep -qiE '^\s*Include\s+/etc/ssh/sshd_config\.d/' "$sshd_conf" 2>/dev/null; then
+            _uses_include=true
         fi
 
-        # Additional SSH hardening: drop brute-force attempts and block empty passwords
-        for param in "MaxAuthTries 4" "PermitEmptyPasswords no" "X11Forwarding no"; do
-            local key="${param%% *}"
-            if grep -qiE "^\s*${key}" "$sshd_conf" 2>/dev/null; then
-                sed -i "s/^\s*${key}.*/${param}/" "$sshd_conf"
-            else
-                echo "${param}" >> "$sshd_conf"
-            fi
-        done
-
-        # On Debian 12+ / Ubuntu 22.04+, sshd_config.d/*.conf is included at the top
-        # of sshd_config (first-match-wins), so cloud-init snippets can override it.
-        if [[ -d /etc/ssh/sshd_config.d ]]; then
+        if $_uses_include; then
+            # On Debian 12+ / Ubuntu 22.04+, sshd_config.d/*.conf is included at the top
+            # of sshd_config (first-match-wins), avoiding Match block conflicts.
             cat > /etc/ssh/sshd_config.d/00-init-hardening.conf <<'SSHDD'
 # Managed by init.sh — takes precedence over cloud-init snippets
 PasswordAuthentication yes
@@ -932,16 +1110,35 @@ PermitEmptyPasswords no
 X11Forwarding no
 SSHDD
             chmod 644 /etc/ssh/sshd_config.d/00-init-hardening.conf
+        else
+            # Edit sshd_config directly using case-insensitive matching; insert before first Match block
+            for param in "PasswordAuthentication yes" "PermitRootLogin no" "MaxAuthTries 4" "PermitEmptyPasswords no" "X11Forwarding no"; do
+                local key="${param%% *}"
+                if grep -qiE "^[[:space:]]*${key}[[:space:]]+" "$sshd_conf" 2>/dev/null; then
+                    sed -i -E "s/^[[:space:]]*${key}[[:space:]]+.*/${param}/I" "$sshd_conf"
+                elif grep -qiE '^[[:space:]]*Match[[:space:]]+' "$sshd_conf" 2>/dev/null; then
+                    local _first_match
+                    _first_match=$(grep -niE '^[[:space:]]*Match[[:space:]]+' "$sshd_conf" | head -1 | cut -d: -f1)
+                    sed -i "${_first_match}i\\${param}" "$sshd_conf"
+                else
+                    echo "${param}" >> "$sshd_conf"
+                fi
+            done
         fi
 
-        systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
-        ok "sshd: PasswordAuthentication=yes, PermitRootLogin=no, MaxAuthTries=4, X11Forwarding=no."
+        if command -v sshd &>/dev/null && ! sshd -t 2>/dev/null; then
+            warn "sshd config test failed (sshd -t) — NOT reloading SSH to prevent lockout!"
+            sshd -t 2>&1 | while IFS= read -r l; do echo -e "  ${YLW}│  $l${R}"; done || true
+        else
+            systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh.socket 2>/dev/null || true
+            ok "sshd: PasswordAuthentication=yes, PermitRootLogin=no, MaxAuthTries=4, X11Forwarding=no."
+        fi
     fi
 
     ok "SSH: password + key login ENABLED."
     warn "Root SSH login: BLOCKED — login as user, then switch to root."
     info "  1. ssh $USERNAME@<server-ip>"
-    info "  2. sudo -i               ← become root (enter ROOT password)"
+    info "  2. sudo -i               ← become root (enter $USERNAME's password)"
     info "  3. exit                  ← leave root, back to $USERNAME"
 
     section_end
@@ -966,9 +1163,6 @@ setup_sudo() {
 # sudo session active for ${SUDO_TIMEOUT} minutes after password entry
 Defaults:$USERNAME  timestamp_timeout=${SUDO_TIMEOUT}
 
-# Require root's password (not the invoking user's) for sudo authentication
-Defaults:$USERNAME  rootpw
-
 # ── Full root access — REQUIRES password ─────────────────────────────
 # apt install, editing system files, systemctl etc.
 $USERNAME ALL=(ALL:ALL) ALL
@@ -986,7 +1180,7 @@ SUDOERS
         visudo -cf "$f" &>/dev/null || { rm -f "$f"; die "Sudoers syntax error."; }
 
     ok "Sudoers written."
-    ok "Full root:                 sudo -i  or  sudo su -        (root password required)"
+    ok "Full root:                 sudo -i  or  sudo su -        ($USERNAME password required)"
     ok "pm2 service:               sudo systemctl restart pm2-$USERNAME  (NO password)"
 
     section_end
@@ -1009,7 +1203,7 @@ export HISTCONTROL=ignoreboth:erasedups
 export HISTSIZE=2000
 export HISTTIMEFORMAT="%Y-%m-%d %H:%M:%S  "
 
-export PS1='\[\e[38;5;82m\][\[\e[1;220m\]\u\[\e[0m\]@\[\e[38;5;45m\]\h\[\e[0m\]:\[\e[1;33m\]\w\[\e[0m\]\[\e[38;5;82m\]]\[\e[0m\]\$ '
+export PS1='\[\e[38;5;82m\][\[\e[1;38;5;220m\]\u\[\e[0m\]@\[\e[38;5;45m\]\h\[\e[0m\]:\[\e[1;33m\]\w\[\e[0m\]\[\e[38;5;82m\]]\[\e[0m\]\$ '
 
 # NVM
 export NVM_DIR="$HOME/.nvm"
@@ -1061,11 +1255,12 @@ pm2_log_size() {
 pm2_clear_logs() {
     local app="${1:-all}"
     if [[ "$app" == "all" ]]; then
-        rm -f ~/.pm2/logs/*.log ~/.pm2/logs/*.gz
-        echo "✓ All PM2 logs cleared"
         pm2 flush
+        rm -f ~/.pm2/logs/*.gz
+        echo "✓ All PM2 logs cleared"
     else
-        rm -f ~/.pm2/logs/"${app}"*.log ~/.pm2/logs/"${app}"*.gz
+        pm2 flush "$app"
+        rm -f ~/.pm2/logs/"${app}"*.gz
         echo "✓ Logs cleared for: $app"
     fi
 }
@@ -1089,32 +1284,47 @@ pm2_start_auto() {
         echo "  plog_errors <app-name>"
         return
     fi
-    
+
     local script="$1"
     shift
 
-    # Extract app name from args or script
-    local app_name prev=""
-    for i in "$@"; do
-        if [[ "$prev" == "--name" ]]; then
-            app_name="$i"
-            break
+    # Extract app name from args (without duplicating --name) or derive from script
+    local app_name="" skip_next=false in_app_args=false
+    local filtered_args=()
+    for arg in "$@"; do
+        if $in_app_args; then
+            filtered_args+=("$arg")
+            continue
         fi
-        prev="$i"
+        if $skip_next; then
+            app_name="$arg"
+            skip_next=false
+            continue
+        fi
+        if [[ "$arg" == "--" ]]; then
+            in_app_args=true
+            filtered_args+=("$arg")
+        elif [[ "$arg" == "--name" ]]; then
+            skip_next=true
+        elif [[ "$arg" == --name=* ]]; then
+            app_name="${arg#--name=}"
+        else
+            filtered_args+=("$arg")
+        fi
     done
-    
+
     app_name="${app_name:-$(basename "$script" | sed 's/\.[^.]*$//')}"
     local logs_dir="$HOME/.pm2/logs"
     mkdir -p "$logs_dir"
-    
+
     # Start with automatic logging
     pm2 start "$script" \
         --name "$app_name" \
         --output "$logs_dir/${app_name}-out.log" \
         --error "$logs_dir/${app_name}-error.log" \
         --log-date-format 'YYYY-MM-DD HH:mm:ss Z' \
-        "$@" 2>&1
-    
+        "${filtered_args[@]}" 2>&1
+
     echo ""
     echo "✓ Started: $app_name"
     echo "  Logs: ~/.pm2/logs/${app_name}-{out,error}.log"
@@ -1135,7 +1345,12 @@ jlogs_errors() {
 
 jlogs_nginx() {
     local limit="${1:-50}"
-    journalctl -u nginx -n "$limit" --no-pager
+    if [[ -r /var/log/nginx/error.log || -r /var/log/nginx/access.log ]]; then
+        [[ -r /var/log/nginx/error.log ]] && { echo "=== /var/log/nginx/error.log ==="; tail -n "$limit" /var/log/nginx/error.log; }
+        [[ -r /var/log/nginx/access.log ]] && { echo "=== /var/log/nginx/access.log ==="; tail -n "$limit" /var/log/nginx/access.log; }
+    else
+        journalctl -u nginx -n "$limit" --no-pager
+    fi
 }
 
 jlogs_pm2() {
@@ -1144,6 +1359,10 @@ jlogs_pm2() {
 }
 
 cockpit_info() {
+    if ! systemctl list-unit-files cockpit.socket &>/dev/null 2>&1; then
+        echo "Cockpit is not installed (re-run init.sh without --no-mon to install it)."
+        return 1
+    fi
     if [[ -f /etc/production-server.conf ]]; then source /etc/production-server.conf; fi
     local u="${DEPLOY_USER:-$USER}"
     echo ""
@@ -1182,14 +1401,20 @@ alias gl='git log --oneline -10'
 alias status='server_status'
 PROFILE
 
+        local ugroup="${USER_GROUP:-$(id -gn "$USERNAME")}"
         chmod 644 "$profile"
-        chown "$USERNAME:$USERNAME" "$profile"
+        chown "$USERNAME:$ugroup" "$profile"
 
         local bashrc="/home/$USERNAME/.bashrc"
+        if [[ ! -f "$bashrc" ]]; then
+            touch "$bashrc"
+            chown "$USERNAME:$ugroup" "$bashrc"
+            chmod 644 "$bashrc"
+        fi
         grep -q "deploy_env" "$bashrc" 2>/dev/null \
             || printf '\n[[ -f ~/.deploy_env ]] && source ~/.deploy_env\n' >> "$bashrc"
 
-    ok "Shell profile written. Aliases: pull, gs, gl, logs, pstatus, psave, status."
+    ok "Shell profile written. Aliases: pull, gs, gl, sys_logs, sys_errors, nginx_logs, pstatus, psave, status."
 
     section_end
 }
@@ -1204,8 +1429,9 @@ install_git() {
     if command -v git &>/dev/null; then
         ok "Git already installed: $(git --version)"
     else
-        _pkg_install git git git
-        ok "Git installed."
+        _pkg_install git git git || die "Failed to install git."
+        command -v git &>/dev/null || die "Git binary not found after installation."
+        ok "Git installed: $(git --version)"
     fi
 
     info "Clone a project:  git clone https://github.com/you/repo.git"
@@ -1223,17 +1449,47 @@ install_node() {
 
     section "07" "NVM + Node.js ${NODE_VER}"
 
-    su - "$USERNAME" -c "
-            set -e
+    local _dl_cmd=""
+    if command -v curl &>/dev/null; then
+        _dl_cmd="curl -fsSL"
+    elif command -v wget &>/dev/null; then
+        _dl_cmd="wget -qO-"
+    else
+        die "Neither curl nor wget is available to download NVM."
+    fi
+
+    if command -v runuser &>/dev/null; then
+        runuser -u "$USERNAME" -- bash -c '
+            set -euo pipefail
+            nvm_url="$1"
+            node_ver="$2"
+            dl_cmd="$3"
+            export NVM_DIR="$HOME/.nvm"
+            if [[ "$dl_cmd" == "curl -fsSL" ]]; then
+                curl -fsSL "$nvm_url" | bash
+            else
+                wget -qO- "$nvm_url" | bash
+            fi
+            source "$NVM_DIR/nvm.sh"
+            nvm install "$node_ver"
+            nvm use "$node_ver"
+            nvm alias default "$node_ver"
+            echo "Node: $(node --version)  NPM: $(npm --version)"
+        ' _ "$NVM_URL" "$NODE_VER" "$_dl_cmd" 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done \
+            || die "Node.js install failed."
+    else
+        su - "$USERNAME" -s /bin/bash -c "
+            set -euo pipefail
             export NVM_DIR=\"\$HOME/.nvm\"
-            curl -fsSL '$NVM_URL' | bash
+            ${_dl_cmd} $(printf '%q' "$NVM_URL") | bash
             source \"\$NVM_DIR/nvm.sh\"
-            nvm install '$NODE_VER'
-            nvm use '$NODE_VER'
-            nvm alias default '$NODE_VER'
+            nvm install $(printf '%q' "$NODE_VER")
+            nvm use $(printf '%q' "$NODE_VER")
+            nvm alias default $(printf '%q' "$NODE_VER")
             echo \"Node: \$(node --version)  NPM: \$(npm --version)\"
         " 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done \
             || die "Node.js install failed."
+    fi
 
     ok "Node.js v${NODE_VER} installed via NVM."
 
@@ -1250,16 +1506,18 @@ install_pm2() {
 
     section "08" "PM2 — Bulletproof Startup"
 
-    su - "$USERNAME" -c "
-            export NVM_DIR=\"\$HOME/.nvm\"; source \"\$NVM_DIR/nvm.sh\"
+    su - "$USERNAME" -s /bin/bash -c '
+            set -euo pipefail
+            export NVM_DIR="$HOME/.nvm"
+            source "$NVM_DIR/nvm.sh"
             npm install -g pm2
-            echo \"PM2: \$(pm2 --version)\"
-        " 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || die "PM2 install failed."
+            echo "PM2: $(pm2 --version)"
+        ' 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || die "PM2 install failed."
     ok "PM2 installed."
 
     local node_bin pm2_bin
-    node_bin=$(su - "$USERNAME" -c 'export NVM_DIR="$HOME/.nvm"; source "$NVM_DIR/nvm.sh"; which node' 2>/dev/null || echo "")
-    pm2_bin=$(su -  "$USERNAME" -c 'export NVM_DIR="$HOME/.nvm"; source "$NVM_DIR/nvm.sh"; which pm2'  2>/dev/null || echo "")
+    node_bin=$(su - "$USERNAME" -s /bin/bash -c 'export NVM_DIR="$HOME/.nvm"; source "$NVM_DIR/nvm.sh"; command -v node' 2>/dev/null || echo "")
+    pm2_bin=$(su -  "$USERNAME" -s /bin/bash -c 'export NVM_DIR="$HOME/.nvm"; source "$NVM_DIR/nvm.sh"; command -v pm2'  2>/dev/null || echo "")
 
     if [[ -n "$pm2_bin" && -n "$node_bin" ]]; then
         env PATH="$(dirname "$node_bin"):$PATH" \
@@ -1268,6 +1526,8 @@ install_pm2() {
         systemctl enable "pm2-$USERNAME" 2>/dev/null \
             && ok "systemd service 'pm2-$USERNAME' enabled." \
             || warn "Enable failed — run manually after first pm2 start."
+    else
+        warn "Could not locate node/pm2 binaries (node='${node_bin}', pm2='${pm2_bin}') — skipping 'pm2 startup systemd'."
     fi
 
     su - "$USERNAME" -c "
@@ -1311,10 +1571,22 @@ JOURNALDCONF
 
     # ── B. Cockpit — Web-based System Management & Real-time Monitoring ───────
     info "Installing Cockpit web console (ultra-lean profile: core system & logs only)..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        cockpit cockpit-system 2>&1 | \
-        tail -5 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+    case "$PKG_MGR" in
+        apt)
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq 2>/dev/null || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                cockpit cockpit-system 2>&1 | \
+                tail -5 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+            ;;
+        dnf|yum)
+            ${PKG_MGR} install -y cockpit cockpit-system 2>&1 | \
+                tail -5 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+            ;;
+        pacman)
+            pacman -Sy --noconfirm cockpit 2>&1 | \
+                tail -5 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+            ;;
+    esac
 
     # Disable heavy auxiliary daemons if previously pulled (packagekitd, udisks2)
     for aux in packagekit udisks2; do
@@ -1332,7 +1604,7 @@ JOURNALDCONF
 
     cat > /etc/cockpit/cockpit.conf <<COCKPITCONF
 [WebService]
-Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 ${_fqdn_origins} https://* wss://*
+Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 ${_fqdn_origins}
 ProtocolHeader = X-Forwarded-Proto
 ForwardedForHeader = X-Forwarded-For
 AllowUnencrypted = true
@@ -1348,32 +1620,53 @@ if [[ $# -lt 1 ]]; then
     exit 1
 fi
 _DOM="$1"
+if ! [[ "$_DOM" =~ ^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+    echo "Error: Invalid domain '${_DOM}'." >&2
+    exit 1
+fi
+_CONF="/etc/cockpit/cockpit.conf"
 mkdir -p /etc/cockpit
-if [[ ! -f /etc/cockpit/cockpit.conf ]]; then
-    cat > /etc/cockpit/cockpit.conf <<EOF
+if [[ ! -f "$_CONF" ]]; then
+    cat > "$_CONF" <<EOF
 [WebService]
-Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://${_DOM} wss://${_DOM} https://* wss://*
+Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://${_DOM} wss://${_DOM}
 ProtocolHeader = X-Forwarded-Proto
 ForwardedForHeader = X-Forwarded-For
 AllowUnencrypted = true
 EOF
 else
-    if grep -q "^Origins" /etc/cockpit/cockpit.conf; then
-        if ! grep -q "${_DOM}" /etc/cockpit/cockpit.conf; then
-            sed -i "/^Origins/ s|$| https://${_DOM} wss://${_DOM}|" /etc/cockpit/cockpit.conf
-        fi
+    if ! grep -q '^\[WebService\]' "$_CONF"; then
+        printf '\n[WebService]\nOrigins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://%s wss://%s\nProtocolHeader = X-Forwarded-Proto\nForwardedForHeader = X-Forwarded-For\nAllowUnencrypted = true\n' "$_DOM" "$_DOM" >> "$_CONF"
     else
-        sed -i "/\[WebService\]/a Origins = https://localhost:9090 https://${_DOM} wss://${_DOM} https://* wss://*" /etc/cockpit/cockpit.conf
-    fi
-    if ! grep -q "^ProtocolHeader" /etc/cockpit/cockpit.conf; then
-        sed -i "/\[WebService\]/a ProtocolHeader = X-Forwarded-Proto" /etc/cockpit/cockpit.conf
-    fi
-    if ! grep -q "^AllowUnencrypted" /etc/cockpit/cockpit.conf; then
-        sed -i "/\[WebService\]/a AllowUnencrypted = true" /etc/cockpit/cockpit.conf
+        if grep -q '^Origins' "$_CONF"; then
+            if ! grep -Fq "https://${_DOM}" "$_CONF"; then
+                _tmp=$(mktemp)
+                awk -v dom="$_DOM" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' "$_CONF" > "$_tmp"
+                mv "$_tmp" "$_CONF"
+                chmod 644 "$_CONF"
+            fi
+        else
+            _tmp=$(mktemp)
+            awk -v dom="$_DOM" '{ print } /^\[WebService\]/ { print "Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://" dom " wss://" dom }' "$_CONF" > "$_tmp"
+            mv "$_tmp" "$_CONF"
+            chmod 644 "$_CONF"
+        fi
+        if ! grep -q '^ProtocolHeader' "$_CONF"; then
+            _tmp=$(mktemp)
+            awk '{ print } /^\[WebService\]/ { print "ProtocolHeader = X-Forwarded-Proto" }' "$_CONF" > "$_tmp"
+            mv "$_tmp" "$_CONF"
+            chmod 644 "$_CONF"
+        fi
+        if ! grep -q '^AllowUnencrypted' "$_CONF"; then
+            _tmp=$(mktemp)
+            awk '{ print } /^\[WebService\]/ { print "AllowUnencrypted = true" }' "$_CONF" > "$_tmp"
+            mv "$_tmp" "$_CONF"
+            chmod 644 "$_CONF"
+        fi
     fi
 fi
 systemctl restart cockpit.socket 2>/dev/null || true
-echo "✔ Added ${_DOM} to /etc/cockpit/cockpit.conf and restarted cockpit.socket."
+echo "✔ Added ${_DOM} to ${_CONF} and restarted cockpit.socket."
 ORIGIN_SCRIPT
     chmod 755 /usr/local/bin/cockpit_add_origin 2>/dev/null || true
 
@@ -1404,12 +1697,36 @@ fi
 DEPLOY_USER="${DEPLOY_USER:-$(id -un 1000 2>/dev/null || echo root)}"
 
 run_pm2() {
-    su - "$DEPLOY_USER" -s /bin/bash -c "export NVM_DIR=\"\$HOME/.nvm\"; [ -s \"\$NVM_DIR/nvm.sh\" ] && source \"\$NVM_DIR/nvm.sh\"; pm2 $*"
+    if [[ "$(id -un)" == "$DEPLOY_USER" ]]; then
+        export NVM_DIR="$HOME/.nvm"
+        [[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh" >/dev/null 2>&1
+        pm2 "$@"
+    elif [[ $EUID -eq 0 ]]; then
+        if command -v runuser &>/dev/null; then
+            runuser -u "$DEPLOY_USER" -- bash -c 'export NVM_DIR="$HOME/.nvm"; [ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh" >/dev/null 2>&1; exec pm2 "$@"' _ "$@"
+        else
+            local _quoted=""
+            local _a
+            for _a in "$@"; do
+                _quoted+=" $(printf '%q' "$_a")"
+            done
+            su "$DEPLOY_USER" -s /bin/bash -c "export NVM_DIR=\"\$HOME/.nvm\"; [ -s \"\$NVM_DIR/nvm.sh\" ] && source \"\$NVM_DIR/nvm.sh\" >/dev/null 2>&1; exec pm2${_quoted}"
+        fi
+    else
+        echo "Error: pm2-admin must be run as ${DEPLOY_USER} or root (current user: $(id -un))." >&2
+        return 1
+    fi
 }
 
 case "${1:-}" in
     json|list-json)
-        run_pm2 jlist 2>/dev/null || echo "[]"
+        _raw=$(run_pm2 jlist 2>/dev/null || true)
+        _json=$(printf '%s\n' "$_raw" | awk '/^\[/{found=1} found')
+        if [[ -n "$_json" ]]; then
+            printf '%s\n' "$_json"
+        else
+            echo "[]"
+        fi
         ;;
     restart)
         run_pm2 restart "${2:-all}"
@@ -1426,6 +1743,7 @@ case "${1:-}" in
     logs)
         app="${2:-all}"
         lines="${3:-100}"
+        [[ "$lines" =~ ^[0-9]+$ ]] || lines=100
         run_pm2 logs "$app" --lines "$lines" --nostream
         ;;
     *)
@@ -1777,12 +2095,24 @@ COCKPITMANIFEST
   <script>
     let currentApp = null;
     let refreshTimer = null;
+    let toastTimer = null;
+    let isLoading = false;
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
 
     function showToast(msg) {
       const t = document.getElementById('toast-msg');
       t.innerText = msg;
       t.style.display = 'block';
-      setTimeout(() => { t.style.display = 'none'; }, 3000);
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { t.style.display = 'none'; }, 3000);
     }
 
     function formatUptime(ms) {
@@ -1798,7 +2128,8 @@ COCKPITMANIFEST
     }
 
     function loadPm2Data() {
-      if (typeof cockpit === 'undefined') return;
+      if (typeof cockpit === 'undefined' || isLoading) return;
+      isLoading = true;
 
       cockpit.spawn(["/usr/local/bin/pm2-admin", "json"])
         .then(data => {
@@ -1811,6 +2142,9 @@ COCKPITMANIFEST
         })
         .catch(err => {
           renderEmptyState("Error querying PM2: " + (err.message || err));
+        })
+        .finally(() => {
+          isLoading = false;
         });
     }
 
@@ -1839,9 +2173,15 @@ COCKPITMANIFEST
         const restarts = (app.pm2_env && app.pm2_env.restart_time) || 0;
         const uptime = (app.pm2_env && app.pm2_env.pm_uptime) ? formatUptime(app.pm2_env.pm_uptime) : '-';
 
+        const safeName = escapeHtml(app.name);
+        const safeId = escapeHtml(app.pm_id);
+        const safeStatus = escapeHtml(status);
+        const safePid = escapeHtml(app.pid || '-');
+        const safeRestarts = escapeHtml(restarts);
+
         totalMem += parseFloat(memMb);
         totalCpu += parseFloat(cpu);
-        totalRestarts += restarts;
+        totalRestarts += Number(restarts) || 0;
         if (status === 'online') onlineCount++;
 
         let badgeClass = 'badge-stopped';
@@ -1851,22 +2191,22 @@ COCKPITMANIFEST
         html += `
           <tr>
             <td>
-              <span class="app-name">${app.name}</span>
-              <span class="app-id">#${app.pm_id}</span>
+              <span class="app-name">${safeName}</span>
+              <span class="app-id">#${safeId}</span>
             </td>
-            <td><span class="badge ${badgeClass}"><span class="dot"></span>${status}</span></td>
-            <td style="font-family:var(--font-mono)">${app.pid || '-'}</td>
+            <td><span class="badge ${badgeClass}"><span class="dot"></span>${safeStatus}</span></td>
+            <td style="font-family:var(--font-mono)">${safePid}</td>
             <td><strong>${memMb}</strong> MB</td>
-            <td>${cpu} %</td>
-            <td>${uptime}</td>
-            <td style="${restarts > 5 ? 'color:var(--danger-text); font-weight:bold;' : ''}">${restarts}</td>
+            <td>${escapeHtml(cpu)} %</td>
+            <td>${escapeHtml(uptime)}</td>
+            <td style="${restarts > 5 ? 'color:var(--danger-text); font-weight:bold;' : ''}">${safeRestarts}</td>
             <td style="text-align:right;">
-              <button class="btn btn-sm" onclick="appAction('restart', '${app.name}')" title="Restart App">🔄</button>
+              <button class="btn btn-sm" data-action="restart" data-app="${safeName}" title="Restart App">🔄</button>
               ${status === 'online'
-                ? `<button class="btn btn-sm btn-danger" onclick="appAction('stop', '${app.name}')" title="Stop App">⏹</button>`
-                : `<button class="btn btn-sm btn-primary" onclick="appAction('start', '${app.name}')" title="Start App">▶</button>`
+                ? `<button class="btn btn-sm btn-danger" data-action="stop" data-app="${safeName}" title="Stop App">⏹</button>`
+                : `<button class="btn btn-sm btn-primary" data-action="start" data-app="${safeName}" title="Start App">▶</button>`
               }
-              <button class="btn btn-sm" onclick="openLogModal('${app.name}')" title="View Logs">📋 Logs</button>
+              <button class="btn btn-sm" data-action="logs" data-app="${safeName}" title="View Logs">📋 Logs</button>
             </td>
           </tr>
         `;
@@ -1880,8 +2220,28 @@ COCKPITMANIFEST
     }
 
     function renderEmptyState(msg) {
-      document.getElementById('apps-tbody').innerHTML = `<tr><td colspan="8" class="empty-state">${msg}</td></tr>`;
+      const tbody = document.getElementById('apps-tbody');
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 8;
+      td.className = 'empty-state';
+      td.textContent = msg;
+      tr.appendChild(td);
+      tbody.innerHTML = '';
+      tbody.appendChild(tr);
     }
+
+    document.getElementById('apps-tbody').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.dataset.action;
+      const appName = btn.dataset.app;
+      if (action === 'logs') {
+        openLogModal(appName);
+      } else {
+        appAction(action, appName);
+      }
+    });
 
     function appAction(action, appName) {
       showToast(`${action.toUpperCase()} ${appName}...`);
@@ -1981,41 +2341,22 @@ MONTUNNEL
     chmod 755 /usr/local/bin/mon_tunnel
     ok "SSH tunnel helper installed → /usr/local/bin/mon_tunnel (or alias 'tunnel')"
 
-    # ── D. PM2 auto-logging & system logrotate ────────────────────────────────
-    if $INSTALL_PM2; then
+    # ── D. PM2 auto-logging helpers ───────────────────────────────────────────
+    if $INSTALL_PM2 && $INSTALL_NVM; then
+        local ugroup="${USER_GROUP:-$(id -gn "$USERNAME")}"
+
         # 1. Clean up pm2-logrotate if present
-        su - "$USERNAME" -c "
+        su - "$USERNAME" -s /bin/bash -c "
             export NVM_DIR=\"\$HOME/.nvm\"; source \"\$NVM_DIR/nvm.sh\"
             pm2 uninstall pm2-logrotate 2>/dev/null || true
             pm2 save 2>/dev/null || true
         " 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
 
-        # 2. Global PM2 default config file for auto-logging
         local pm2_home="/home/${USERNAME}/.pm2"
         mkdir -p "$pm2_home"
-        
-        cat > "$pm2_home/conf.js" <<'PM2CONF'
-// PM2 Global Configuration
-module.exports = {
-  apps: [],
-  default_options: {
-    output: null,
-    error: null,
-    log: null,
-    log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
-    autorestart: true,
-    max_restarts: 10,
-    min_uptime: '10s',
-    max_memory_restart: '500M',
-    merge_logs: false,
-    ignore_watch: ['node_modules', '.git', 'logs', 'dist']
-  }
-};
-PM2CONF
-        chown "$USERNAME:$USERNAME" "$pm2_home/conf.js"
-        ok "PM2 global config created."
+        chown "$USERNAME:$ugroup" "$pm2_home"
 
-        # 3. Create auto-logging wrapper helper script
+        # 2. Create auto-logging wrapper helper script
         cat > "$pm2_home/pm2-start-logs.sh" <<'PM2STARTSCRIPT'
 #!/bin/bash
 # pm2-start-logs.sh — PM2 app start with AUTOMATIC detailed logging
@@ -2024,9 +2365,21 @@ set -euo pipefail
 get_app_name() {
     local script="$1"
     shift
+    local prev="" in_app_args=false
     for i in "$@"; do
-        if [[ "${prev:-}" == "--name" ]]; then
+        if $in_app_args; then
+            continue
+        fi
+        if [[ "$i" == "--" ]]; then
+            in_app_args=true
+            continue
+        fi
+        if [[ "$prev" == "--name" ]]; then
             echo "$i"
+            return 0
+        fi
+        if [[ "$i" == --name=* ]]; then
+            echo "${i#--name=}"
             return 0
         fi
         prev="$i"
@@ -2045,8 +2398,8 @@ setup_nvm() {
 }
 
 if [[ $# -eq 0 ]]; then
-    echo "Usage: pm2-start-logs <app.js> [pm2-options]"
-    echo "Example: pm2-start-logs app.js --name myapp -- --port 3000"
+    echo "Usage: pm2-start-logs.sh <app.js> [pm2-options]"
+    echo "Example: pm2-start-logs.sh app.js --name myapp -- --port 3000"
     exit 1
 fi
 
@@ -2059,12 +2412,37 @@ logs_dir="$HOME/.pm2/logs"
 
 mkdir -p "$logs_dir"
 
+# Strip --name / --name=<val> before forwarding to avoid duplicate flags
+filtered_args=()
+skip_next=false
+in_app_args=false
+for arg in "$@"; do
+    if $in_app_args; then
+        filtered_args+=("$arg")
+        continue
+    fi
+    if $skip_next; then
+        skip_next=false
+        continue
+    fi
+    if [[ "$arg" == "--" ]]; then
+        in_app_args=true
+        filtered_args+=("$arg")
+    elif [[ "$arg" == "--name" ]]; then
+        skip_next=true
+    elif [[ "$arg" == --name=* ]]; then
+        continue
+    else
+        filtered_args+=("$arg")
+    fi
+done
+
 pm2 start "$script" \
     --name "$app_name" \
     --output "$logs_dir/${app_name}-out.log" \
     --error "$logs_dir/${app_name}-error.log" \
     --log-date-format 'YYYY-MM-DD HH:mm:ss Z' \
-    "$@" 2>&1
+    "${filtered_args[@]}" 2>&1
 
 echo ""
 echo "✓ App started: $app_name"
@@ -2072,19 +2450,21 @@ echo "  Output logs: $logs_dir/${app_name}-out.log"
 echo "  Error logs:  $logs_dir/${app_name}-error.log"
 PM2STARTSCRIPT
         chmod +x "$pm2_home/pm2-start-logs.sh"
-        chown "$USERNAME:$USERNAME" "$pm2_home/pm2-start-logs.sh"
+        chown "$USERNAME:$ugroup" "$pm2_home/pm2-start-logs.sh"
+        ln -sf "$pm2_home/pm2-start-logs.sh" "$pm2_home/pm2-start-logs" 2>/dev/null || true
+        chown -h "$USERNAME:$ugroup" "$pm2_home/pm2-start-logs" 2>/dev/null || true
         ok "PM2 auto-logging wrapper script created."
 
-        # 4. Create enhanced ecosystem.config.js template
-        cat > "$pm2_home/ecosystem.template.js" <<'ECOSYSTEMTEMPLATE'
+        # 3. Create enhanced ecosystem.config.js template
+        cat > "$pm2_home/ecosystem.template.js" <<ECOSYSTEMTEMPLATE
 module.exports = {
   apps: [
     {
       name: 'api-server',
       script: 'app.js',
-      cwd: '/home/username/projects/api',
-      output: '/home/username/.pm2/logs/api-server-out.log',
-      error: '/home/username/.pm2/logs/api-server-error.log',
+      cwd: '/home/${USERNAME}/projects/api',
+      output: '/home/${USERNAME}/.pm2/logs/api-server-out.log',
+      error: '/home/${USERNAME}/.pm2/logs/api-server-error.log',
       log_date_format: 'YYYY-MM-DD HH:mm:ss Z',
       instances: 1,
       exec_mode: 'cluster',
@@ -2098,7 +2478,7 @@ module.exports = {
   ]
 };
 ECOSYSTEMTEMPLATE
-        chown "$USERNAME:$USERNAME" "$pm2_home/ecosystem.template.js"
+        chown "$USERNAME:$ugroup" "$pm2_home/ecosystem.template.js"
         ok "PM2 ecosystem.config.js template created → ~/.pm2/ecosystem.template.js"
     fi
 
@@ -2153,15 +2533,14 @@ echo -e "  \${GRY}Memory:\${R}        \${mem_color}\${mem_used}MB / \${mem_total
 swap_total=\$(free -m | awk '/^Swap:/{print \$2}')
 swap_used=\$(free  -m | awk '/^Swap:/{print \$3}')
 swappiness=\$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 10)
-ram_trigger=\$(( 100 - swappiness ))
 if [[ -n "\${swap_total}" && "\${swap_total}" -gt 0 ]] 2>/dev/null; then
     swap_pct=\$(( swap_used * 100 / swap_total ))
     if   (( swap_pct >= 80 )); then swap_color=\$RED
     elif (( swap_pct >= 40 )); then swap_color=\$YLW
     else                            swap_color=\$GRN; fi
-    echo -e "  \${GRY}Swap:\${R}          \${swap_color}\${swap_used}MB / \${swap_total}MB (\${swap_pct}%)\${R} \${GRY}[triggers at \${ram_trigger}% RAM, swappiness=\${swappiness}]\${R}"
+    echo -e "  \${GRY}Swap:\${R}          \${swap_color}\${swap_used}MB / \${swap_total}MB (\${swap_pct}%)\${R} \${GRY}[vm.swappiness=\${swappiness}]\${R}"
 else
-    echo -e "  \${GRY}Swap:\${R}          \${GRY}None configured\${R}"
+    echo -e "  \${GRY}Swap:\${R}          \${GRY}None configured (vm.swappiness=\${swappiness})\${R}"
 fi
 
 disk_pct=\$(df -h / | awk 'NR==2{print \$5}' | tr -d '%')
@@ -2176,20 +2555,30 @@ echo -e "  \${GRY}Uptime:\${R}        \${WHT}\$(uptime -p)\${R}"
 # ── PM2 Apps ──────────────────────────────────────────────────────────────────
 echo ""
 echo -e "  \${BOLD}\${WHT}Node.js Apps (PM2)\${R}"
-if command -v su &>/dev/null && id "${deploy_user}" &>/dev/null; then
+if [[ "\$(id -un)" == "${deploy_user}" ]]; then
+    (
+        export NVM_DIR="\$HOME/.nvm"
+        [[ -s "\$NVM_DIR/nvm.sh" ]] && source "\$NVM_DIR/nvm.sh" 2>/dev/null
+        pm2 list 2>/dev/null
+    ) || echo -e "  \${GRY}  pm2 not available or no apps running\${R}"
+elif [[ \$EUID -eq 0 ]] && id "${deploy_user}" &>/dev/null; then
     su - "${deploy_user}" -s /bin/bash -c \
-        'export NVM_DIR="\$HOME/.nvm"; source "\$NVM_DIR/nvm.sh" 2>/dev/null; pm2 list 2>/dev/null' \
+        'export NVM_DIR="\$HOME/.nvm"; [ -s "\$NVM_DIR/nvm.sh" ] && source "\$NVM_DIR/nvm.sh" 2>/dev/null; pm2 list 2>/dev/null' \
         2>/dev/null || echo -e "  \${GRY}  pm2 not available or no apps running\${R}"
 else
-    echo -e "  \${GRY}  Deploy user not found\${R}"
+    echo -e "  \${GRY}  Run as ${deploy_user} or with sudo to view PM2 apps\${R}"
 fi
 
 # ── Firewall ──────────────────────────────────────────────────────────────────
 echo ""
 echo -e "  \${BOLD}\${WHT}Firewall (UFW)\${R}"
 if command -v ufw &>/dev/null; then
-    ufw_status=\$(ufw status 2>/dev/null | head -1)
-    echo -e "  \${GRY}\${ufw_status}\${R}"
+    if [[ \$EUID -eq 0 ]]; then
+        ufw_status=\$(ufw status 2>/dev/null | head -1)
+        echo -e "  \${GRY}\${ufw_status}\${R}"
+    else
+        echo -e "  \${GRY}  (run with sudo to view UFW status)\${R}"
+    fi
 fi
 
 # ── Management & Monitoring Stack ─────────────────────────────────────────────
@@ -2209,14 +2598,17 @@ if command -v docker &>/dev/null; then
     echo -e "  \${BOLD}\${WHT}Docker\${R}"
     if systemctl is-active --quiet docker 2>/dev/null; then
         echo -e "  \${GRN}✔\${R}  Docker daemon running"
-        running=\$(docker ps --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null)
-        if [[ -n "\${running}" ]]; then
-            echo -e "  \${GRY}  CONTAINER                STATUS              IMAGE\${R}"
-            echo "\${running}" | while IFS=\$'\t' read -r name status image; do
-                printf "  \${GRY}  %-24s %-20s %s\${R}\n" "\${name}" "\${status}" "\${image}"
-            done
+        if running=\$(docker ps --format '{{.Names}}\t{{.Status}}\t{{.Image}}' 2>/dev/null); then
+            if [[ -n "\${running}" ]]; then
+                echo -e "  \${GRY}  CONTAINER                STATUS              IMAGE\${R}"
+                echo "\${running}" | while IFS=\$'\t' read -r name status image; do
+                    printf "  \${GRY}  %-24s %-20s %s\${R}\n" "\${name}" "\${status}" "\${image}"
+                done
+            else
+                echo -e "  \${GRY}  No running containers\${R}"
+            fi
         else
-            echo -e "  \${GRY}  No running containers\${R}"
+            echo -e "  \${GRY}  (permission denied — run with sudo or add user to the docker group)\${R}"
         fi
     else
         echo -e "  \${GRY}  Docker daemon not running (sudo systemctl start docker)\${R}"
@@ -2225,7 +2617,7 @@ fi
 
 echo ""
 echo -e "  \${GRY}\${HR}\${R}"
-echo -e "  \${GRY}Web Console (Host, Logs & PM2): http://localhost:9090 (Cockpit via SSH tunnel)\${R}"
+echo -e "  \${GRY}Web Console (Host, Logs & PM2): https://localhost:9090 (Cockpit via SSH tunnel)\${R}"
 echo ""
 STATUSSCRIPT
 
@@ -2240,6 +2632,13 @@ STATUSSCRIPT
 
 harden_kernel() {
     section "10" "Kernel Hardening (sysctl)"
+
+    local _file_max_line=""
+    local _cur_file_max=0
+    _cur_file_max=$(cat /proc/sys/fs/file-max 2>/dev/null || echo 0)
+    if [[ "$_cur_file_max" =~ ^[0-9]+$ ]] && (( _cur_file_max < 100000 )); then
+        _file_max_line="fs.file-max                              = 100000"
+    fi
 
     cat > "$SYSCTL_CONF" <<SYSCTL
 # Kernel hardening — init.sh v${SCRIPT_VERSION}
@@ -2259,9 +2658,8 @@ net.ipv4.conf.all.send_redirects         = 0
 net.ipv6.conf.all.accept_redirects       = 0
 net.ipv6.conf.default.accept_redirects   = 0
 
-# Disable IPv6 Router Advertisements (prevents rogue router MITM)
-net.ipv6.conf.all.accept_ra              = 0
-net.ipv6.conf.default.accept_ra          = 0
+# Note: net.ipv6.conf.*.accept_ra is intentionally left at OS default
+# so cloud VPS providers using SLAAC keep IPv6 default routing intact.
 
 # Log suspicious packets & ignore broadcasts
 net.ipv4.conf.all.log_martians           = 1
@@ -2272,17 +2670,18 @@ fs.protected_hardlinks                   = 1
 fs.protected_symlinks                    = 1
 
 # Node.js performance & memory tuning
-fs.file-max                              = 100000
+${_file_max_line}
 net.core.somaxconn                       = 65535
 net.ipv4.tcp_max_tw_buckets              = 1440000
 vm.swappiness                            = ${SWAPPINESS:-10}
 vm.vfs_cache_pressure                    = 50
 SYSCTL
     chmod 644 "$SYSCTL_CONF"
-    sysctl -p "$SYSCTL_CONF" 2>/dev/null | tail -3 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
+    sysctl -e -p "$SYSCTL_CONF" 2>/dev/null | tail -3 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
 
     # ── Swap Configuration & Cushion ─────────────────────────────────────────
     local swap_action="${SWAP_SIZE:-2G}"
+    swap_action="${swap_action,,}"
     local active_swappiness="${SWAPPINESS:-10}"
     local active_threshold="${SWAP_RAM_THRESHOLD:-90}"
 
@@ -2291,14 +2690,14 @@ SYSCTL
     elif [[ "$swap_action" == "keep" ]]; then
         local current_sw
         current_sw=$(grep SwapTotal /proc/meminfo 2>/dev/null | awk '{printf "%d MB", $2/1024}' || echo "active")
-        ok "Retaining existing swap configuration (${current_sw}, activates at ${active_threshold}% RAM, swappiness=${active_swappiness})."
+        ok "Retaining existing swap configuration (${current_sw}, vm.swappiness=${active_swappiness})."
     else
         local alloc_flag alloc_mb
-        if [[ "$swap_action" =~ ^([0-9]+)[Gg]$ ]]; then
+        if [[ "$swap_action" =~ ^([0-9]+)g$ ]]; then
             local num="${BASH_REMATCH[1]}"
             alloc_mb=$(( num * 1024 ))
             alloc_flag="${num}G"
-        elif [[ "$swap_action" =~ ^([0-9]+)[Mm]$ ]]; then
+        elif [[ "$swap_action" =~ ^([0-9]+)m$ ]]; then
             local num="${BASH_REMATCH[1]}"
             alloc_mb="$num"
             alloc_flag="${num}M"
@@ -2311,6 +2710,7 @@ SYSCTL
         fi
 
         local need_create=true
+        local swap_activated=false
         if [[ -f /swapfile ]]; then
             local existing_bytes
             existing_bytes=$(stat -c %s /swapfile 2>/dev/null || wc -c < /swapfile 2>/dev/null || echo 0)
@@ -2318,8 +2718,12 @@ SYSCTL
             if (( existing_bytes >= target_bytes * 95 / 100 && existing_bytes <= target_bytes * 105 / 100 )); then
                 need_create=false
                 chmod 600 /swapfile
-                swapon /swapfile &>/dev/null || true
-                ok "Existing /swapfile matches requested size (${alloc_flag}) — active."
+                if swapon /swapfile &>/dev/null || grep -q '^/swapfile[[:space:]]' /proc/swaps 2>/dev/null; then
+                    swap_activated=true
+                    ok "Existing /swapfile matches requested size (${alloc_flag}) — active."
+                else
+                    warn "Existing /swapfile matches size (${alloc_flag}) but swapon failed."
+                fi
             else
                 info "Resizing existing /swapfile to ${alloc_flag}..."
                 swapoff /swapfile 2>/dev/null || true
@@ -2329,24 +2733,44 @@ SYSCTL
 
         if $need_create; then
             info "Allocating ${alloc_flag} swapfile (/swapfile)..."
-            fallocate -l "$alloc_flag" /swapfile 2>/dev/null || \
-                dd if=/dev/zero of=/swapfile bs=1M count="$alloc_mb" status=none 2>/dev/null || true
-            if [[ -f /swapfile ]]; then
+            if fallocate -l "$alloc_flag" /swapfile 2>/dev/null; then
                 chmod 600 /swapfile
                 mkswap /swapfile &>/dev/null || true
                 if swapon /swapfile &>/dev/null; then
-                    ok "${alloc_flag} swap cushion created & activated (/swapfile)."
+                    swap_activated=true
                 else
-                    warn "Swapfile created but swapon failed (environment may be containerized or lack swap privileges)."
-                fi
-                if ! grep -q '/swapfile' /etc/fstab 2>/dev/null; then
-                    echo '/swapfile none swap sw 0 0' >> /etc/fstab
+                    # fallocate can produce holes rejected on XFS/Btrfs; retry with dd
+                    rm -f /swapfile
+                    dd if=/dev/zero of=/swapfile bs=1M count="$alloc_mb" status=none 2>/dev/null || true
+                    if [[ -f /swapfile ]]; then
+                        chmod 600 /swapfile
+                        mkswap /swapfile &>/dev/null || true
+                        swapon /swapfile &>/dev/null && swap_activated=true || true
+                    fi
                 fi
             else
-                warn "Failed to create /swapfile (insufficient disk space or permission denied)."
+                dd if=/dev/zero of=/swapfile bs=1M count="$alloc_mb" status=none 2>/dev/null || true
+                if [[ -f /swapfile ]]; then
+                    chmod 600 /swapfile
+                    mkswap /swapfile &>/dev/null || true
+                    swapon /swapfile &>/dev/null && swap_activated=true || true
+                fi
+            fi
+
+            if $swap_activated; then
+                ok "${alloc_flag} swap cushion created & activated (/swapfile)."
+            else
+                rm -f /swapfile
+                warn "Failed to activate /swapfile (insufficient disk space, unsupported filesystem, or containerized environment). /etc/fstab unchanged."
             fi
         fi
-        ok "Swap configured: ${alloc_flag} (/swapfile, activates at ${active_threshold}% RAM, swappiness=${active_swappiness})."
+
+        if $swap_activated; then
+            if ! grep -q '^/swapfile[[:space:]]' /etc/fstab 2>/dev/null; then
+                echo '/swapfile none swap sw 0 0' >> /etc/fstab
+            fi
+            ok "Swap configured: ${alloc_flag} (/swapfile, vm.swappiness=${active_swappiness})."
+        fi
     fi
 
     ok "Kernel: SYN flood, IP spoof, ICMP, file descriptor & memory limits tuned."
@@ -2371,6 +2795,9 @@ setup_fail2ban() {
         ok "fail2ban installed."
     fi
 
+    local ssh_port
+    ssh_port=$(detect_ssh_port)
+
     local f2b_source_line="backend  = systemd"
     if [[ -f /var/log/auth.log ]]; then
         f2b_source_line="logpath  = /var/log/auth.log"
@@ -2379,7 +2806,7 @@ setup_fail2ban() {
     cat > "/etc/fail2ban/jail.d/node-provision.conf" <<F2B
 [sshd]
 enabled  = true
-port     = ssh
+port     = ${ssh_port}
 ${f2b_source_line}
 maxretry = 5
 findtime = 600
@@ -2387,9 +2814,10 @@ bantime  = 3600
 ignoreip = 127.0.0.1/8 ::1
 F2B
     chmod 644 "/etc/fail2ban/jail.d/node-provision.conf"
+    systemctl enable --now fail2ban 2>/dev/null || true
     systemctl restart fail2ban 2>/dev/null || true
 
-    ok "fail2ban: ban after 5 failed SSH attempts (1 hour)."
+    ok "fail2ban: enabled on SSH port ${ssh_port} (ban after 5 failed attempts, 1 hour)."
 
     section_end
 }
@@ -2407,61 +2835,67 @@ setup_firewall() {
         warn "UFW not installed: apt-get install -y ufw"; section_end; return
     fi
 
-    # Detect SSH port from sshd_config (fallback to 22 safely without pipefail trigger)
-    local ssh_port=22
-    if [[ -f /etc/ssh/sshd_config ]]; then
-        local detected_port
-        detected_port=$(awk '/^[Pp]ort[ \t]+[0-9]+/ {print $2; exit}' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true)
-        if [[ -n "$detected_port" && "$detected_port" =~ ^[0-9]+$ ]]; then
-            ssh_port="$detected_port"
-        fi
-    fi
+    # Detect SSH port reliably (sshd -T, sshd_config.d/*.conf, sshd_config)
+    local ssh_port
+    ssh_port=$(detect_ssh_port)
 
     # Enforce IPv6 filtering in UFW so IPv6 cannot bypass firewall
     if [[ -f /etc/default/ufw ]]; then
         sed -i 's/^IPV6=.*/IPV6=yes/' /etc/default/ufw 2>/dev/null || true
     fi
 
-    run "ufw default deny incoming"
-    run "ufw default allow outgoing"
-    run "ufw default deny routed"
-    run "ufw logging low"
-    run "ufw allow $ssh_port/tcp   comment 'SSH'"
+    run ufw default deny incoming
+    run ufw default allow outgoing
+    run ufw default deny routed
+    run ufw logging low
+    run ufw allow "${ssh_port}/tcp" comment 'SSH'
     # Cockpit Web Console (9090) is strictly bound to 127.0.0.1 — no external UFW rule opened
 
     if [[ "$OPEN_NGINX_PORTS" == true ]]; then
-        run "ufw allow 80/tcp comment 'HTTP'"
-        run "ufw allow 443/tcp comment 'HTTPS'"
-        run "ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC'"
+        run ufw allow 80/tcp comment 'HTTP'
+        run ufw allow 443/tcp comment 'HTTPS'
+        run ufw allow 443/udp comment 'HTTPS HTTP/3 QUIC'
     fi
 
     if [[ "$OPEN_EMAIL_PORTS" == true ]]; then
-        run "ufw allow 25/tcp comment 'SMTP'"
-        run "ufw allow 465/tcp comment 'SMTPS'"
-        run "ufw allow 587/tcp comment 'SMTP Submission'"
-        run "ufw allow 143/tcp comment 'IMAP'"
-        run "ufw allow 993/tcp comment 'IMAPS'"
-        run "ufw allow 110/tcp comment 'POP3'"
-        run "ufw allow 995/tcp comment 'POP3S'"
+        run ufw allow 25/tcp comment 'SMTP'
+        run ufw allow 465/tcp comment 'SMTPS'
+        run ufw allow 587/tcp comment 'SMTP Submission'
+        run ufw allow 143/tcp comment 'IMAP'
+        run ufw allow 993/tcp comment 'IMAPS'
+        run ufw allow 110/tcp comment 'POP3'
+        run ufw allow 995/tcp comment 'POP3S'
     fi
 
+    local applied_custom=()
     if [[ -n "$CUSTOM_PORTS" ]]; then
         IFS=',' read -ra PORTS <<< "$CUSTOM_PORTS"
         for port in "${PORTS[@]}"; do
             port=$(echo "$port" | xargs)  # trim whitespace
-            if [[ -n "$port" ]]; then
-                run "ufw allow $port comment 'Custom'"
+            [[ -z "$port" ]] && continue
+            if validate_port_spec "$port"; then
+                if run ufw allow "$port" comment 'Custom'; then
+                    applied_custom+=("$port")
+                else
+                    warn "Failed to add UFW rule for custom port '$port'."
+                fi
+            else
+                warn "Skipping invalid custom port specification: '$port'."
             fi
         done
     fi
 
-    ufw --force enable 2>/dev/null || true
-
-    local fw_desc="SSH($ssh_port)"
-    [[ "$OPEN_NGINX_PORTS" == true ]] && fw_desc="$fw_desc, Nginx(80/443)"
-    [[ "$OPEN_EMAIL_PORTS" == true ]] && fw_desc="$fw_desc, Email"
-    [[ -n "$CUSTOM_PORTS" ]] && fw_desc="$fw_desc, Custom($CUSTOM_PORTS)"
-    ok "UFW active: $fw_desc open. Allow other ports as needed."
+    if ufw --force enable 2>/dev/null; then
+        UFW_ACTIVE=true
+        local fw_desc="SSH($ssh_port)"
+        [[ "$OPEN_NGINX_PORTS" == true ]] && fw_desc="$fw_desc, Nginx(80/443)"
+        [[ "$OPEN_EMAIL_PORTS" == true ]] && fw_desc="$fw_desc, Email"
+        (( ${#applied_custom[@]} > 0 )) && fw_desc="$fw_desc, Custom($(IFS=','; echo "${applied_custom[*]}"))"
+        ok "UFW active: $fw_desc open. Allow other ports as needed."
+    else
+        UFW_ACTIVE=false
+        warn "UFW failed to enable — check firewall permissions or run 'sudo ufw enable' manually."
+    fi
     info "Open more ports as needed:  sudo ufw allow <port>/tcp"
 
     section_end
@@ -2474,6 +2908,14 @@ setup_firewall() {
 setup_logrotate() {
     section "13" "Log Rotation"
 
+    if ! $INSTALL_PM2 || ! $INSTALL_NVM; then
+        warn "Skipped — PM2/NVM not installed."
+        section_end
+        return
+    fi
+
+    local ugroup="${USER_GROUP:-$(id -gn "$USERNAME")}"
+
     cat > "/etc/logrotate.d/$USERNAME" <<LOGROTATE
 /home/$USERNAME/.pm2/logs/*.log {
     daily
@@ -2482,18 +2924,19 @@ setup_logrotate() {
     delaycompress
     missingok
     notifempty
-    create 0640 $USERNAME $USERNAME
+    su $USERNAME $ugroup
+    create 0640 $USERNAME $ugroup
     sharedscripts
     postrotate
         su - $USERNAME -s /bin/bash -c \
-            'export NVM_DIR="\$HOME/.nvm"; source "\$NVM_DIR/nvm.sh"; pm2 reloadLogs' \
+            'export NVM_DIR="\$HOME/.nvm"; [ -s "\$NVM_DIR/nvm.sh" ] && source "\$NVM_DIR/nvm.sh"; pm2 reloadLogs' \
             2>/dev/null || true
     endscript
 }
 LOGROTATE
     chmod 644 "/etc/logrotate.d/$USERNAME"
 
-    ok "Logrotate configured: daily rotation, compression, copytruncate (0 MB idle RAM)."
+    ok "Logrotate configured: daily rotation, compression, pm2 reloadLogs (0 MB idle RAM)."
 
     section_end
 }
@@ -2513,7 +2956,11 @@ setup_unattended_upgrades() {
 
     if ! dpkg -s unattended-upgrades &>/dev/null; then
         info "Installing unattended-upgrades..."
-        _pkg_install unattended-upgrades
+        if ! _pkg_install unattended-upgrades || ! dpkg -s unattended-upgrades &>/dev/null; then
+            warn "Failed to install unattended-upgrades — automatic security updates skipped."
+            section_end
+            return
+        fi
     fi
 
     cat > /etc/apt/apt.conf.d/20auto-upgrades <<'AUTOUPG'
@@ -2534,23 +2981,30 @@ AUTOUPG
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 write_server_metadata() {
+    local _meta_node="$NODE_VER"
+    $INSTALL_NVM || _meta_node="none"
+    local _meta_mon="none"
+    $SETUP_MON && _meta_mon="cockpit"
+    local _meta_ufw="false"
+    $UFW_ACTIVE && _meta_ufw="true"
+
     cat > /etc/production-server.conf <<EOF
 # Production Server Metadata — generated by init.sh
 # Shared state across docker.sh, nginx.sh, and companion tools
 DEPLOY_USER="${USERNAME}"
 DEPLOY_HOME="/home/${USERNAME}"
-NODE_VERSION="${NODE_VER}"
+NODE_VERSION="${_meta_node}"
 PROVISION_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 OS_ID="${OS_ID:-unknown}"
 OS_VERSION_ID="${OS_VERSION_ID:-}"
 OS_CODENAME="${OS_CODENAME:-}"
-MONITORING="cockpit"
+MONITORING="${_meta_mon}"
 COCKPIT_PORT="9090"
 DOCKER_METRICS_PORT="9323"
 SWAP_SIZE="${SWAP_SIZE:-auto}"
 SWAP_RAM_THRESHOLD="${SWAP_RAM_THRESHOLD:-90}"
 SWAPPINESS="${SWAPPINESS:-10}"
-UFW_CONFIGURED="true"
+UFW_CONFIGURED="${_meta_ufw}"
 OPEN_NGINX_PORTS="${OPEN_NGINX_PORTS}"
 EOF
     chmod 644 /etc/production-server.conf 2>/dev/null || true
@@ -2573,24 +3027,41 @@ print_summary() {
     _sep() { echo -e "  ${PRP}${BOLD}╠${HR2}╣${R}"; }
     _hdr() { printf "  ${PRP}${BOLD}║${R}  ${CYN}${BOLD}%-72s${R}  ${PRP}${BOLD}║${R}\n" "$1"; }
 
+    local _sum_node="skipped (--no-nvm)"
+    $INSTALL_NVM && _sum_node="v${NODE_VER}  (via NVM ${NVM_VERSION})"
+    local _sum_pm2="skipped"
+    ( $INSTALL_PM2 && $INSTALL_NVM ) && _sum_pm2="pm2-${USERNAME}  (auto-starts on reboot)"
+    local _sum_swap="${SWAP_SIZE:-2G} (vm.swappiness=${SWAPPINESS:-10})"
+    local _sum_mon="skipped (--no-mon)"
+    $SETUP_MON && _sum_mon="Cockpit GUI :9090  (0 MB idle RAM)"
+    local _sum_fw="skipped (--no-fw)"
+    if $GEN_FW; then
+        $UFW_ACTIVE && _sum_fw="UFW active" || _sum_fw="UFW not enabled (check warnings)"
+    fi
+    local _sum_upg="skipped (non-apt OS)"
+    [[ "$PKG_MGR" == "apt" ]] && _sum_upg="unattended-upgrades (daily security patches)"
+
     _hdr "Server Details"
     _sep
     _row "User"           "$USERNAME"
     _row "Home Directory" "/home/$USERNAME"
-    _row "Node.js"        "v${NODE_VER}  (via NVM ${NVM_VERSION})"
-    _row "PM2 Service"    "pm2-${USERNAME}  (auto-starts on reboot)"
-    _row "Swap Cushion"   "${SWAP_SIZE:-2G} (trigger: ${SWAP_RAM_THRESHOLD:-90}% RAM, swappiness=${SWAPPINESS:-10})"
+    _row "Node.js"        "$_sum_node"
+    _row "PM2 Service"    "$_sum_pm2"
+    _row "Swap Cushion"   "$_sum_swap"
+    _row "Firewall"       "$_sum_fw"
     _row "SSH Access"     "Password + SSH Key  (both supported)"
     _row "Root Access"    "sudo -i  (direct root SSH disabled)"
-    _row "Monitoring"     "Cockpit GUI :9090  (0 MB idle RAM)"
-    _row "Auto Updates"   "unattended-upgrades (daily security patches)"
+    _row "Monitoring"     "$_sum_mon"
+    _row "Auto Updates"   "$_sum_upg"
 
     _sep
-    if [[ -n "$PASSWORD" && "$PASSWORD" != "__KEEP__" ]]; then
+    if $PASS_WAS_AUTO && [[ -n "$PASSWORD" ]]; then
         _row "Password" "$PASSWORD"
         _row "" "Save this now -- it will NOT be shown again."
-    else
+    elif [[ "$CUSTOM_PASS" == "__KEEP__" ]]; then
         _row "Password" "(existing password retained)"
+    else
+        _row "Password" "(custom password -- not shown again)"
     fi
 
     _sep
@@ -2629,26 +3100,28 @@ print_summary() {
         printf "  ${PRP}${BOLD}║${R}  ${CYN}>${R}  ${WHT}%-69s${R}  ${PRP}${BOLD}║${R}\n" "$s"
     done
 
-    _sep
-    _hdr "COCKPIT WEB CONSOLE (Host, Logs & Node.js PM2 GUI)"
-    _sep
-    local cockpit_info=(
-        "Access via SSH Tunnel (Socket Active on 127.0.0.1:9090):"
-        "  ssh -L 9090:127.0.0.1:9090 ${USERNAME}@<server-ip>"
-        "  Open in Browser: https://localhost:9090"
-        "  Login with: ${USERNAME} (or root) and your password"
-        ""
-        "Features Included:"
-        "  - Node.js (PM2) GUI: live app list, RAM/CPU, start/stop & logs"
-        "  - Real-time hardware utilization (CPU, RAM, Disk I/O, Network)"
-        "  - systemd service control (start/stop/restart PM2, Nginx, Docker)"
-        "  - Journald log search, filtering by priority, unit, and keyword"
-        "  - Web terminal with full root/sudo escalation"
-        "  - Pure Zero-Idle-RAM: sleeps completely until opened in browser"
-    )
-    for s in "${cockpit_info[@]}"; do
-        printf "  ${PRP}${BOLD}║${R}  ${WHT}%-72s${R}  ${PRP}${BOLD}║${R}\n" "$s"
-    done
+    if $SETUP_MON; then
+        _sep
+        _hdr "COCKPIT WEB CONSOLE (Host, Logs & Node.js PM2 GUI)"
+        _sep
+        local cockpit_info=(
+            "Access via SSH Tunnel (Socket Active on 127.0.0.1:9090):"
+            "  ssh -L 9090:127.0.0.1:9090 ${USERNAME}@<server-ip>"
+            "  Open in Browser: https://localhost:9090"
+            "  Login with: ${USERNAME} (or root) and your password"
+            ""
+            "Features Included:"
+            "  - Node.js (PM2) GUI: live app list, RAM/CPU, start/stop & logs"
+            "  - Real-time hardware utilization (CPU, RAM, Disk I/O, Network)"
+            "  - systemd service control (start/stop/restart PM2, Nginx, Docker)"
+            "  - Journald log search, filtering by priority, unit, and keyword"
+            "  - Web terminal with full root/sudo escalation"
+            "  - Pure Zero-Idle-RAM: sleeps completely until opened in browser"
+        )
+        for s in "${cockpit_info[@]}"; do
+            printf "  ${PRP}${BOLD}║${R}  ${WHT}%-72s${R}  ${PRP}${BOLD}║${R}\n" "$s"
+        done
+    fi
 
     _sep
     _hdr "Add a Second Project (fully independent)"
@@ -2674,10 +3147,13 @@ print_summary() {
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 main() {
+    parse_args "$@"
+
+    [[ $EUID -eq 0 ]] || die "Must run as root: sudo ./init.sh"
+
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
     touch "$LOG_FILE" 2>/dev/null && chmod 640 "$LOG_FILE" 2>/dev/null || true
 
-    parse_args "$@"
     show_banner
     prompt_inputs   # ask for username, password, Node version if not passed as flags
 
