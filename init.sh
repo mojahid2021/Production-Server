@@ -1716,9 +1716,40 @@ JOURNALDCONF
         _fqdn_origins="https://${_server_fqdn} wss://${_server_fqdn}"
     fi
 
+    # Preserve any previously registered valid non-wildcard origins across re-runs
+    local _base_origins="https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 ${_fqdn_origins}"
+    local _existing_origins=""
+    if [[ -f /etc/cockpit/cockpit.conf ]]; then
+        _existing_origins=$(awk '
+            /^Origins[[:space:]]*=/ {
+                sub(/^Origins[[:space:]]*=[[:space:]]*/, "")
+                for (i = 1; i <= NF; i++) {
+                    if ($i != "https://*" && $i != "wss://*" && $i ~ /^(https|http|wss|ws):\/\/[^[:space:]]+$/) {
+                        print $i
+                    }
+                }
+            }
+        ' /etc/cockpit/cockpit.conf 2>/dev/null || true)
+    fi
+    local _merged_origins=""
+    local _tok _base_arr=() _exist_arr=()
+    IFS=' ' read -r -a _base_arr <<< "$_base_origins"
+    if [[ -n "$_existing_origins" ]]; then
+        while IFS= read -r _tok; do
+            [[ -n "$_tok" ]] && _exist_arr+=("$_tok")
+        done <<< "$_existing_origins"
+    fi
+    for _tok in "${_base_arr[@]}" "${_exist_arr[@]}"; do
+        [[ -z "$_tok" ]] && continue
+        case " ${_merged_origins} " in
+            *" ${_tok} "*) ;;
+            *) _merged_origins="${_merged_origins:+${_merged_origins} }${_tok}" ;;
+        esac
+    done
+
     cat > /etc/cockpit/cockpit.conf <<COCKPITCONF
 [WebService]
-Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 ${_fqdn_origins}
+Origins = ${_merged_origins}
 ProtocolHeader = X-Forwarded-Proto
 ForwardedForHeader = X-Forwarded-For
 AllowUnencrypted = true
@@ -1728,60 +1759,114 @@ COCKPITCONF
     cat > /usr/local/bin/cockpit_add_origin <<'ORIGIN_SCRIPT'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -lt 1 ]]; then
-    echo "Usage: sudo cockpit_add_origin <domain>"
-    echo "Example: sudo cockpit_add_origin cockpit.example.com"
-    exit 1
-fi
-_DOM="$1"
-if ! [[ "$_DOM" =~ ^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]; then
-    echo "Error: Invalid domain '${_DOM}'." >&2
-    exit 1
-fi
 _CONF="/etc/cockpit/cockpit.conf"
+
+if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    echo "Usage: sudo cockpit_add_origin <domain> [domain2 ...]"
+    echo "       sudo cockpit_add_origin --list"
+    echo "Example: sudo cockpit_add_origin cockpit.example.com"
+    [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]] && exit 0 || exit 1
+fi
+
+if [[ "${1:-}" == "--list" ]]; then
+    if [[ -f "$_CONF" ]]; then
+        grep -E '^Origins[[:space:]]*=' "$_CONF" || echo "(no Origins line configured)"
+    else
+        echo "(${_CONF} not found)"
+    fi
+    exit 0
+fi
+
+_DOMAINS=()
+for _d in "$@"; do
+    if ! [[ "$_d" =~ ^[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+        echo "Error: Invalid domain '${_d}'." >&2
+        exit 1
+    fi
+    _DOMAINS+=("$_d")
+done
+
+_ALL_PAIRS=""
+for _d in "${_DOMAINS[@]}"; do
+    _ALL_PAIRS+=" https://${_d} wss://${_d}"
+done
+
 mkdir -p /etc/cockpit
+_CHANGED=false
 if [[ ! -f "$_CONF" ]]; then
     cat > "$_CONF" <<EOF
 [WebService]
-Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://${_DOM} wss://${_DOM}
+Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090${_ALL_PAIRS}
 ProtocolHeader = X-Forwarded-Proto
 ForwardedForHeader = X-Forwarded-For
 AllowUnencrypted = true
 EOF
+    chmod 644 "$_CONF"
+    _CHANGED=true
 else
     if ! grep -q '^\[WebService\]' "$_CONF"; then
-        printf '\n[WebService]\nOrigins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://%s wss://%s\nProtocolHeader = X-Forwarded-Proto\nForwardedForHeader = X-Forwarded-For\nAllowUnencrypted = true\n' "$_DOM" "$_DOM" >> "$_CONF"
+        printf '\n[WebService]\nOrigins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090%s\nProtocolHeader = X-Forwarded-Proto\nForwardedForHeader = X-Forwarded-For\nAllowUnencrypted = true\n' "$_ALL_PAIRS" >> "$_CONF"
+        _CHANGED=true
     else
-        if grep -q '^Origins' "$_CONF"; then
-            if ! grep -Fq "https://${_DOM}" "$_CONF"; then
+        if grep -q '^Origins[[:space:]]*=' "$_CONF"; then
+            if grep -qE '^Origins[[:space:]]*=.*(https://\*|wss://\*)' "$_CONF"; then
                 _tmp=$(mktemp)
-                awk -v dom="$_DOM" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' "$_CONF" > "$_tmp"
+                awk '/^Origins[[:space:]]*=/ { gsub(/[[:space:]]+(https|wss):\/\/\*/, ""); } { print }' "$_CONF" > "$_tmp"
                 mv "$_tmp" "$_CONF"
                 chmod 644 "$_CONF"
+                _CHANGED=true
             fi
+            for _d in "${_DOMAINS[@]}"; do
+                if ! awk -v target="https://${_d}" '
+                    /^Origins[[:space:]]*=/ {
+                        for (i = 1; i <= NF; i++) if ($i == target) found = 1
+                    }
+                    END { exit (found ? 0 : 1) }
+                ' "$_CONF"; then
+                    _tmp=$(mktemp)
+                    awk -v dom="$_d" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' "$_CONF" > "$_tmp"
+                    mv "$_tmp" "$_CONF"
+                    chmod 644 "$_CONF"
+                    _CHANGED=true
+                fi
+            done
         else
             _tmp=$(mktemp)
-            awk -v dom="$_DOM" '{ print } /^\[WebService\]/ { print "Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090 https://" dom " wss://" dom }' "$_CONF" > "$_tmp"
+            awk -v pairs="$_ALL_PAIRS" '{ print } /^\[WebService\]/ { print "Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090" pairs }' "$_CONF" > "$_tmp"
             mv "$_tmp" "$_CONF"
             chmod 644 "$_CONF"
+            _CHANGED=true
         fi
         if ! grep -q '^ProtocolHeader' "$_CONF"; then
             _tmp=$(mktemp)
             awk '{ print } /^\[WebService\]/ { print "ProtocolHeader = X-Forwarded-Proto" }' "$_CONF" > "$_tmp"
             mv "$_tmp" "$_CONF"
             chmod 644 "$_CONF"
+            _CHANGED=true
+        fi
+        if ! grep -q '^ForwardedForHeader' "$_CONF"; then
+            _tmp=$(mktemp)
+            awk '{ print } /^\[WebService\]/ { print "ForwardedForHeader = X-Forwarded-For" }' "$_CONF" > "$_tmp"
+            mv "$_tmp" "$_CONF"
+            chmod 644 "$_CONF"
+            _CHANGED=true
         fi
         if ! grep -q '^AllowUnencrypted' "$_CONF"; then
             _tmp=$(mktemp)
             awk '{ print } /^\[WebService\]/ { print "AllowUnencrypted = true" }' "$_CONF" > "$_tmp"
             mv "$_tmp" "$_CONF"
             chmod 644 "$_CONF"
+            _CHANGED=true
         fi
     fi
 fi
-systemctl stop cockpit.service 2>/dev/null || true
-systemctl restart cockpit.socket 2>/dev/null || true
-echo "✔ Added ${_DOM} to ${_CONF} and restarted cockpit.socket."
+if $_CHANGED; then
+    systemctl stop cockpit.service 2>/dev/null || true
+    systemctl restart cockpit.socket 2>/dev/null || true
+    echo "✔ Updated ${_CONF} (${_DOMAINS[*]}) and restarted cockpit.socket."
+else
+    echo "✔ Origins already present in ${_CONF} (${_DOMAINS[*]})."
+fi
 ORIGIN_SCRIPT
     chmod 755 /usr/local/bin/cockpit_add_origin 2>/dev/null || true
 
@@ -1798,7 +1883,11 @@ COCKPITSOCK
     systemctl enable cockpit.socket 2>/dev/null || true
     if systemctl restart cockpit.socket 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done; then
         if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
-            ok "Cockpit web console enabled and restarted on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
+            if command -v ss &>/dev/null && ! ss -tln 2>/dev/null | grep -q '127\.0\.0\.1:9090'; then
+                warn "cockpit.socket is active but 127.0.0.1:9090 is not visible in 'ss -tln' — verify listener."
+            else
+                ok "Cockpit web console enabled and listening on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
+            fi
         else
             warn "cockpit.socket restarted but is not active — check 'systemctl status cockpit.socket'."
         fi

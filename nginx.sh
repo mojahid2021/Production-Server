@@ -611,19 +611,23 @@ collect_site_type() {
         [[ "$PROXY_PORT" =~ ^[0-9]+$ ]] && (( PROXY_PORT >= 1 && PROXY_PORT <= 65535 )) && break
         warn "Enter a valid port number (1–65535)."
       done
-      PROXY_PASS="http://${PROXY_HOST}:${PROXY_PORT}"
-      info "Proxying to: ${PROXY_PASS}"
       if [[ "$PROXY_PORT" == "9090" ]]; then
-        info "Port 9090 (Cockpit Web Console) detected — automatically enabling WebSocket & live streaming optimization."
+        PROXY_PASS="https://${PROXY_HOST}:${PROXY_PORT}"
+        info "Proxying to: ${PROXY_PASS} (Cockpit TLS)"
+        info "Port 9090 (Cockpit Web Console) detected — automatically enabling TLS proxy, WebSocket & live streaming optimization."
         FEAT_WEBSOCKET=true
       else
+        PROXY_PASS="http://${PROXY_HOST}:${PROXY_PORT}"
+        info "Proxying to: ${PROXY_PASS}"
         ask_yes_no "Enable WebSocket support? (Socket.io, ws://, etc.)" "n" && FEAT_WEBSOCKET=true
       fi
-      # Public/static assets directory — optional for reverse proxy
-      if ask_yes_no "Serve a local static/public directory alongside this proxy?" "n"; then
-        SERVE_PROXY_STATIC=true
-        ROOT_DIR=$(ask_input "Static directory path" "/var/www/${DOMAIN}/public")
-        ensure_dir "$ROOT_DIR"
+      # Public/static assets directory — optional for non-Cockpit reverse proxies
+      if [[ "$PROXY_PORT" != "9090" ]]; then
+        if ask_yes_no "Serve a local static/public directory alongside this proxy?" "n"; then
+          SERVE_PROXY_STATIC=true
+          ROOT_DIR=$(ask_input "Static directory path" "/var/www/${DOMAIN}/public")
+          ensure_dir "$ROOT_DIR"
+        fi
       fi
       ;;
     php)
@@ -952,7 +956,6 @@ emit_security_headers() {
     [[ "${SITE_TYPE:-}" == "proxy" ]] && \
       csp="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https: wss: ws:;"
     cat <<SECHDR
-${pad}add_header X-Frame-Options                   "SAMEORIGIN"                            always;
 ${pad}add_header X-Content-Type-Options            "nosniff"                               always;
 ${pad}add_header X-XSS-Protection                  "1; mode=block"                         always;
 ${pad}add_header Referrer-Policy                   "strict-origin-when-cross-origin"       always;
@@ -961,6 +964,7 @@ ${pad}add_header X-Permitted-Cross-Domain-Policies "none"                       
 ${pad}add_header Cross-Origin-Opener-Policy        "same-origin"                           always;
 SECHDR
     if [[ ! ( "${SITE_TYPE:-}" == "proxy" && "${PROXY_PORT:-}" == "9090" ) ]]; then
+      echo "${pad}add_header X-Frame-Options                   \"SAMEORIGIN\"                            always;"
       echo "${pad}add_header Content-Security-Policy           \"${csp}\"                                always;"
     fi
     [[ "${SITE_TYPE:-}" != "proxy" ]] && \
@@ -985,10 +989,13 @@ PROXYD
   [[ "$FEAT_HIDE_VERSION" == "true" ]] && echo "${pad}proxy_hide_header     X-Powered-By;"
   [[ "$FEAT_UPLOAD" == "true" ]]       && echo "${pad}proxy_request_buffering off;"
   if [[ "$PROXY_PORT" == "9090" ]]; then
+    echo "${pad}proxy_ssl_verify      off;"
+    [[ "$FEAT_UPLOAD" != "true" ]] && echo "${pad}proxy_request_buffering off;"
     echo "${pad}proxy_read_timeout    86400s;"
+    echo "${pad}proxy_send_timeout    86400s;"
     echo "${pad}gzip                  off;"
     echo "${pad}proxy_set_header      Upgrade           \$http_upgrade;"
-    echo "${pad}proxy_set_header      Connection        \$http_connection;"
+    echo "${pad}proxy_set_header      Connection        \$connection_upgrade;"
   else
     [[ "$FEAT_UPLOAD" != "true" ]] && echo "${pad}proxy_read_timeout    90s;"
     if [[ "$FEAT_WEBSOCKET" == "true" ]]; then
@@ -1985,38 +1992,91 @@ test_and_reload() {
   fi
 
   if [[ "$SITE_TYPE" == "proxy" && "$PROXY_PORT" == "9090" ]]; then
+    local -a _cockpit_domains=("${DOMAIN}")
+    [[ "${ENABLE_WWW:-false}" == "true" ]] && _cockpit_domains+=("www.${DOMAIN}")
     if command -v cockpit_add_origin &>/dev/null; then
-      cockpit_add_origin "${DOMAIN}" 2>/dev/null || true
-    elif [[ -f /etc/cockpit/cockpit.conf ]]; then
-      local _cockpit_changed=false
-      if ! grep -Fq "https://${DOMAIN}" /etc/cockpit/cockpit.conf 2>/dev/null; then
-        local _ctmp
-        _ctmp=$(mktemp)
-        awk -v dom="$DOMAIN" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' /etc/cockpit/cockpit.conf > "$_ctmp"
-        mv "$_ctmp" /etc/cockpit/cockpit.conf
-        chmod 644 /etc/cockpit/cockpit.conf
+      local _cd
+      for _cd in "${_cockpit_domains[@]}"; do
+        cockpit_add_origin "$_cd" 2>/dev/null || true
+      done
+    elif [[ -f /etc/cockpit/cockpit.conf || -d /etc/cockpit ]] || systemctl list-unit-files cockpit.socket &>/dev/null 2>&1; then
+      local _cockpit_conf="/etc/cockpit/cockpit.conf"
+      local _cockpit_changed=false _ctmp _cd
+      local _origin_pairs=""
+      for _cd in "${_cockpit_domains[@]}"; do
+        _origin_pairs+=" https://${_cd} wss://${_cd}"
+      done
+      mkdir -p /etc/cockpit
+      if [[ ! -f "$_cockpit_conf" ]]; then
+        cat > "$_cockpit_conf" <<COCKPITFALLBACK
+[WebService]
+Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090${_origin_pairs}
+ProtocolHeader = X-Forwarded-Proto
+ForwardedForHeader = X-Forwarded-For
+AllowUnencrypted = true
+COCKPITFALLBACK
+        chmod 644 "$_cockpit_conf"
         _cockpit_changed=true
-      fi
-      if ! grep -q '^ProtocolHeader' /etc/cockpit/cockpit.conf 2>/dev/null; then
-        local _ctmp
-        _ctmp=$(mktemp)
-        awk '{ print } /^\[WebService\]/ { print "ProtocolHeader = X-Forwarded-Proto" }' /etc/cockpit/cockpit.conf > "$_ctmp"
-        mv "$_ctmp" /etc/cockpit/cockpit.conf
-        chmod 644 /etc/cockpit/cockpit.conf
+      elif ! grep -q '^\[WebService\]' "$_cockpit_conf" 2>/dev/null; then
+        printf '\n[WebService]\nOrigins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090%s\nProtocolHeader = X-Forwarded-Proto\nForwardedForHeader = X-Forwarded-For\nAllowUnencrypted = true\n' "$_origin_pairs" >> "$_cockpit_conf"
         _cockpit_changed=true
-      fi
-      if ! grep -q '^AllowUnencrypted' /etc/cockpit/cockpit.conf 2>/dev/null; then
-        local _ctmp
-        _ctmp=$(mktemp)
-        awk '{ print } /^\[WebService\]/ { print "AllowUnencrypted = true" }' /etc/cockpit/cockpit.conf > "$_ctmp"
-        mv "$_ctmp" /etc/cockpit/cockpit.conf
-        chmod 644 /etc/cockpit/cockpit.conf
-        _cockpit_changed=true
+      else
+        # Strip legacy wildcard tokens (https://* / wss://*) that Cockpit rejects/ignores
+        if grep -qE '^Origins[[:space:]]*=.*(https://\*|wss://\*)' "$_cockpit_conf" 2>/dev/null; then
+          _ctmp=$(mktemp)
+          awk '/^Origins[[:space:]]*=/ { gsub(/[[:space:]]+(https|wss):\/\/\*/, ""); } { print }' "$_cockpit_conf" > "$_ctmp"
+          mv "$_ctmp" "$_cockpit_conf"
+          chmod 644 "$_cockpit_conf"
+          _cockpit_changed=true
+        fi
+        if grep -q '^Origins[[:space:]]*=' "$_cockpit_conf" 2>/dev/null; then
+          for _cd in "${_cockpit_domains[@]}"; do
+            if ! awk -v target="https://${_cd}" '
+                /^Origins[[:space:]]*=/ {
+                    for (i = 1; i <= NF; i++) if ($i == target) found = 1
+                }
+                END { exit (found ? 0 : 1) }
+            ' "$_cockpit_conf"; then
+              _ctmp=$(mktemp)
+              awk -v dom="$_cd" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' "$_cockpit_conf" > "$_ctmp"
+              mv "$_ctmp" "$_cockpit_conf"
+              chmod 644 "$_cockpit_conf"
+              _cockpit_changed=true
+            fi
+          done
+        else
+          _ctmp=$(mktemp)
+          awk -v pairs="$_origin_pairs" '{ print } /^\[WebService\]/ { print "Origins = https://localhost:9090 http://localhost:9090 https://127.0.0.1:9090 http://127.0.0.1:9090" pairs }' "$_cockpit_conf" > "$_ctmp"
+          mv "$_ctmp" "$_cockpit_conf"
+          chmod 644 "$_cockpit_conf"
+          _cockpit_changed=true
+        fi
+        if ! grep -q '^ProtocolHeader' "$_cockpit_conf" 2>/dev/null; then
+          _ctmp=$(mktemp)
+          awk '{ print } /^\[WebService\]/ { print "ProtocolHeader = X-Forwarded-Proto" }' "$_cockpit_conf" > "$_ctmp"
+          mv "$_ctmp" "$_cockpit_conf"
+          chmod 644 "$_cockpit_conf"
+          _cockpit_changed=true
+        fi
+        if ! grep -q '^ForwardedForHeader' "$_cockpit_conf" 2>/dev/null; then
+          _ctmp=$(mktemp)
+          awk '{ print } /^\[WebService\]/ { print "ForwardedForHeader = X-Forwarded-For" }' "$_cockpit_conf" > "$_ctmp"
+          mv "$_ctmp" "$_cockpit_conf"
+          chmod 644 "$_cockpit_conf"
+          _cockpit_changed=true
+        fi
+        if ! grep -q '^AllowUnencrypted' "$_cockpit_conf" 2>/dev/null; then
+          _ctmp=$(mktemp)
+          awk '{ print } /^\[WebService\]/ { print "AllowUnencrypted = true" }' "$_cockpit_conf" > "$_ctmp"
+          mv "$_ctmp" "$_cockpit_conf"
+          chmod 644 "$_cockpit_conf"
+          _cockpit_changed=true
+        fi
       fi
       if $_cockpit_changed; then
         systemctl stop cockpit.service 2>/dev/null || true
         systemctl restart cockpit.socket 2>/dev/null || true
-        success "Registered https://${DOMAIN} in Cockpit Origins (/etc/cockpit/cockpit.conf)."
+        success "Registered ${_cockpit_domains[*]} in Cockpit Origins (${_cockpit_conf})."
       fi
     fi
   fi
@@ -2053,6 +2113,12 @@ final_summary() {
     echo -e "  ${BOLD}SSL certs      :${RESET} /etc/ssl/acmesh/${DOMAIN}/"
     echo -e "  ${BOLD}Renewal        :${RESET} Automatic (acme.sh cron, 3 AM daily)"
     echo -e "  ${BOLD}On renewal     :${RESET} systemctl reload nginx — zero downtime"
+  fi
+  if [[ "$SITE_TYPE" == "proxy" && "$PROXY_PORT" == "9090" ]]; then
+    echo ""
+    echo -e "  ${YELLOW}${BOLD}Cockpit Security Tip:${RESET}"
+    echo -e "  For public Cockpit domains, consider restricting access with IP allow-listing"
+    echo -e "  or Cloudflare Access. Private SSH tunnel access ('tunnel') also remains available."
   fi
   echo ""
   echo -e "  ${CYAN}Commands:${RESET}"
