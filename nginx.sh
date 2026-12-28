@@ -957,10 +957,12 @@ ${pad}add_header X-Content-Type-Options            "nosniff"                    
 ${pad}add_header X-XSS-Protection                  "1; mode=block"                         always;
 ${pad}add_header Referrer-Policy                   "strict-origin-when-cross-origin"       always;
 ${pad}add_header Permissions-Policy                "camera=(), microphone=(), geolocation=()" always;
-${pad}add_header Content-Security-Policy           "${csp}"                                always;
 ${pad}add_header X-Permitted-Cross-Domain-Policies "none"                                  always;
 ${pad}add_header Cross-Origin-Opener-Policy        "same-origin"                           always;
 SECHDR
+    if [[ ! ( "${SITE_TYPE:-}" == "proxy" && "${PROXY_PORT:-}" == "9090" ) ]]; then
+      echo "${pad}add_header Content-Security-Policy           \"${csp}\"                                always;"
+    fi
     [[ "${SITE_TYPE:-}" != "proxy" ]] && \
       echo "${pad}add_header Cross-Origin-Embedder-Policy      \"require-corp\"                          always;"
   fi
@@ -974,7 +976,7 @@ ${pad}proxy_http_version    1.1;
 ${pad}proxy_set_header      Host              \$host;
 ${pad}proxy_set_header      X-Real-IP         \$remote_addr;
 ${pad}proxy_set_header      X-Forwarded-For   \$proxy_add_x_forwarded_for;
-${pad}proxy_set_header      X-Forwarded-Proto \$scheme;
+${pad}proxy_set_header      X-Forwarded-Proto \$proxy_x_forwarded_proto;
 ${pad}proxy_set_header      X-Forwarded-Host  \$host;
 ${pad}proxy_set_header      X-Forwarded-Port  \$server_port;
 ${pad}proxy_connect_timeout 10s;
@@ -985,12 +987,14 @@ PROXYD
   if [[ "$PROXY_PORT" == "9090" ]]; then
     echo "${pad}proxy_read_timeout    86400s;"
     echo "${pad}gzip                  off;"
-  elif [[ "$FEAT_UPLOAD" != "true" ]]; then
-    echo "${pad}proxy_read_timeout    90s;"
-  fi
-  if [[ "$FEAT_WEBSOCKET" == "true" || "$PROXY_PORT" == "9090" ]]; then
     echo "${pad}proxy_set_header      Upgrade           \$http_upgrade;"
-    echo "${pad}proxy_set_header      Connection        \"upgrade\";"
+    echo "${pad}proxy_set_header      Connection        \$http_connection;"
+  else
+    [[ "$FEAT_UPLOAD" != "true" ]] && echo "${pad}proxy_read_timeout    90s;"
+    if [[ "$FEAT_WEBSOCKET" == "true" ]]; then
+      echo "${pad}proxy_set_header      Upgrade           \$http_upgrade;"
+      echo "${pad}proxy_set_header      Connection        \$connection_upgrade;"
+    fi
   fi
 }
 
@@ -1197,6 +1201,31 @@ ensure_global_http_snippets() {
 # Disable directory listing globally across all server blocks
 autoindex off;
 SECC
+  fi
+
+  local _has_conn_map=false _has_proto_map=false
+  grep -rq '\$connection_upgrade' /etc/nginx/nginx.conf /etc/nginx/conf.d/ 2>/dev/null && _has_conn_map=true
+  grep -rq '\$proxy_x_forwarded_proto' /etc/nginx/nginx.conf /etc/nginx/conf.d/ 2>/dev/null && _has_proto_map=true
+  if [[ "$_has_conn_map" == "false" || "$_has_proto_map" == "false" ]]; then
+    {
+      echo "# Shared reverse-proxy maps (WebSocket Connection & Cloudflare/upstream X-Forwarded-Proto)"
+      if [[ "$_has_conn_map" == "false" ]]; then
+        cat <<'CMAP'
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ""      close;
+}
+CMAP
+      fi
+      if [[ "$_has_proto_map" == "false" ]]; then
+        cat <<'PMAP'
+map $http_x_forwarded_proto $proxy_x_forwarded_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+PMAP
+      fi
+    } >> /etc/nginx/conf.d/proxy-maps.conf
   fi
 
   if [[ "$FEAT_GZIP" == "true" ]] && \
@@ -1959,8 +1988,33 @@ test_and_reload() {
     if command -v cockpit_add_origin &>/dev/null; then
       cockpit_add_origin "${DOMAIN}" 2>/dev/null || true
     elif [[ -f /etc/cockpit/cockpit.conf ]]; then
-      if ! grep -q "${DOMAIN}" /etc/cockpit/cockpit.conf 2>/dev/null; then
-        sed -i "/^Origins/ s|$| https://${DOMAIN} wss://${DOMAIN}|" /etc/cockpit/cockpit.conf 2>/dev/null || true
+      local _cockpit_changed=false
+      if ! grep -Fq "https://${DOMAIN}" /etc/cockpit/cockpit.conf 2>/dev/null; then
+        local _ctmp
+        _ctmp=$(mktemp)
+        awk -v dom="$DOMAIN" '/^Origins[[:space:]]*=/ { $0 = $0 " https://" dom " wss://" dom } { print }' /etc/cockpit/cockpit.conf > "$_ctmp"
+        mv "$_ctmp" /etc/cockpit/cockpit.conf
+        chmod 644 /etc/cockpit/cockpit.conf
+        _cockpit_changed=true
+      fi
+      if ! grep -q '^ProtocolHeader' /etc/cockpit/cockpit.conf 2>/dev/null; then
+        local _ctmp
+        _ctmp=$(mktemp)
+        awk '{ print } /^\[WebService\]/ { print "ProtocolHeader = X-Forwarded-Proto" }' /etc/cockpit/cockpit.conf > "$_ctmp"
+        mv "$_ctmp" /etc/cockpit/cockpit.conf
+        chmod 644 /etc/cockpit/cockpit.conf
+        _cockpit_changed=true
+      fi
+      if ! grep -q '^AllowUnencrypted' /etc/cockpit/cockpit.conf 2>/dev/null; then
+        local _ctmp
+        _ctmp=$(mktemp)
+        awk '{ print } /^\[WebService\]/ { print "AllowUnencrypted = true" }' /etc/cockpit/cockpit.conf > "$_ctmp"
+        mv "$_ctmp" /etc/cockpit/cockpit.conf
+        chmod 644 /etc/cockpit/cockpit.conf
+        _cockpit_changed=true
+      fi
+      if $_cockpit_changed; then
+        systemctl stop cockpit.service 2>/dev/null || true
         systemctl restart cockpit.socket 2>/dev/null || true
         success "Registered https://${DOMAIN} in Cockpit Origins (/etc/cockpit/cockpit.conf)."
       fi

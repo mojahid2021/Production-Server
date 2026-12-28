@@ -63,6 +63,10 @@ readonly STATUS_SCRIPT="/usr/local/bin/server_status"
 OPEN_NGINX_PORTS=false
 OPEN_EMAIL_PORTS=false
 CUSTOM_PORTS=""
+CUSTOM_ROOT_PASS=""
+ROOT_PASSWORD=""
+ROOT_PASS_WAS_AUTO=false
+ROOT_HAS_PASS=false
 NODE_VER_SET=false
 PASS_WAS_AUTO=false
 USER_GROUP=""
@@ -155,6 +159,25 @@ validate_swappiness_args() {
     fi
 }
 
+root_has_password() {
+    local _status _field
+    if command -v passwd &>/dev/null; then
+        _status=$(passwd -S root 2>/dev/null | awk '{print $2}' || true)
+        if [[ "$_status" == "P" ]]; then
+            return 0
+        elif [[ "$_status" == "L" || "$_status" == "NP" ]]; then
+            return 1
+        fi
+    fi
+    if [[ -r /etc/shadow ]]; then
+        _field=$(awk -F: '$1=="root"{print $2}' /etc/shadow 2>/dev/null || true)
+        if [[ -n "$_field" && "$_field" != !* && "$_field" != \** ]]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 #  BANNER
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -202,6 +225,7 @@ usage() {
     printf  "    ${CYN}%-22s${R}  ${WHT}%s${R}\n" \
         "-u  USERNAME"   "Deploy username                       (required)" \
         "-p  PASSWORD"   "Custom password                       (auto-generated if omitted)" \
+        "-r  ROOT_PASS"  "Custom root password for sudo -i      (optional; auto-set if locked)" \
         "-k  PUBKEY"     "Path to SSH public key file           (optional)" \
         "-n  NODE_VER"   "Node.js version: 18, 20, 22, lts/*   (default: 20)" \
         "    --swap-size" "Swap size: 2G, 1G, 4G, 0/none to skip (default: auto-detected)" \
@@ -244,6 +268,9 @@ parse_args() {
             -p)
                 [[ $# -ge 2 ]] || die "Option -p requires a password."
                 CUSTOM_PASS="$2"; shift 2 ;;
+            -r|--root-pass)
+                [[ $# -ge 2 ]] || die "Option $1 requires a password."
+                CUSTOM_ROOT_PASS="$2"; shift 2 ;;
             -k)
                 [[ $# -ge 2 ]] || die "Option -k requires a public key path."
                 SSH_PUBKEY="$2"; shift 2 ;;
@@ -284,6 +311,10 @@ parse_args() {
 
     if [[ -n "$CUSTOM_PASS" && ${#CUSTOM_PASS} -lt 8 ]]; then
         die "Custom password provided via -p is too short (minimum 8 characters)."
+    fi
+
+    if [[ -n "$CUSTOM_ROOT_PASS" && ${#CUSTOM_ROOT_PASS} -lt 8 ]]; then
+        die "Custom root password provided via -r/--root-pass is too short (minimum 8 characters)."
     fi
 
     if $NODE_VER_SET && ! validate_node_ver "$NODE_VER"; then
@@ -431,6 +462,54 @@ prompt_inputs() {
         _step_end
     else
         echo -e "  ${TICK}  ${GRY}Password provided via flag.${R}"
+        echo ""
+    fi
+
+    # ── Root Password (required for sudo -i / Defaults: rootpw) ──────────────
+    if root_has_password; then
+        ROOT_HAS_PASS=true
+    else
+        ROOT_HAS_PASS=false
+    fi
+
+    if [[ -z "$CUSTOM_ROOT_PASS" ]]; then
+        echo ""
+        _step 2 5 "Root Password (for sudo -i)"
+        if $ROOT_HAS_PASS; then
+            _hint "Root already has a password configured on this system."
+            _hint "Because sudo uses 'rootpw', switching to root (sudo -i) requires the ROOT password."
+            _hint "Press Enter to KEEP current root password, or type a new one (min 8 chars):"
+            echo -e "  ${PRP}${BOLD}│${R}"
+            _prompt && get_input -s && CUSTOM_ROOT_PASS="$REPLY"
+            echo ""
+            if [[ -z "$CUSTOM_ROOT_PASS" ]]; then
+                CUSTOM_ROOT_PASS="__KEEP__"
+                _ok "Current root password will be preserved."
+            elif [[ ${#CUSTOM_ROOT_PASS} -lt 8 ]]; then
+                _warn "Root password too short (min 8 chars) — preserving current root password."
+                CUSTOM_ROOT_PASS="__KEEP__"
+            else
+                _ok "New custom root password accepted  ${GRY}(length: ${#CUSTOM_ROOT_PASS} chars — not shown again)${R}"
+            fi
+        else
+            _hint "Root currently has NO password (locked, standard on fresh Ubuntu/cloud VMs)."
+            _hint "Because sudo enforces 'rootpw', a root password is required so 'sudo -i' works."
+            _hint "Type a custom root password (min 8 chars), or press Enter to auto-generate one:"
+            echo -e "  ${PRP}${BOLD}│${R}"
+            _prompt && get_input -s && CUSTOM_ROOT_PASS="$REPLY"
+            echo ""
+            if [[ -z "$CUSTOM_ROOT_PASS" ]]; then
+                _ok "Root password will be auto-generated  ${GRY}(${PASS_LEN} chars, shown once in summary)${R}"
+            elif [[ ${#CUSTOM_ROOT_PASS} -lt 8 ]]; then
+                _warn "Root password too short (min 8 chars) — will auto-generate a secure one instead."
+                CUSTOM_ROOT_PASS=""
+            else
+                _ok "Custom root password accepted  ${GRY}(length: ${#CUSTOM_ROOT_PASS} chars — not shown again)${R}"
+            fi
+        fi
+        _step_end
+    else
+        echo -e "  ${TICK}  ${GRY}Root password provided via flag.${R}"
         echo ""
     fi
 
@@ -672,6 +751,13 @@ prompt_inputs() {
         _conf_row "Password"     "keep existing"
     else
         _conf_row "Password"     "$([ -n "$CUSTOM_PASS" ] && echo "custom (hidden)" || echo "will be auto-generated")"
+    fi
+    if [[ "$CUSTOM_ROOT_PASS" == "__KEEP__" ]]; then
+        _conf_row "Root Password" "keep existing"
+    elif [[ -n "$CUSTOM_ROOT_PASS" ]]; then
+        _conf_row "Root Password" "custom (hidden)"
+    else
+        _conf_row "Root Password" "will be auto-generated (root was locked)"
     fi
     if $INSTALL_NVM; then
         _conf_row "Node.js"  "v${NODE_VER}  (via NVM ${NVM_VERSION})"
@@ -1029,6 +1115,30 @@ create_user() {
         ok "Password set."
     fi
 
+    # Configure root password safely so 'Defaults: rootpw' never locks out admin access
+    if [[ -n "$CUSTOM_ROOT_PASS" && "$CUSTOM_ROOT_PASS" != "__KEEP__" ]]; then
+        ROOT_PASSWORD="$CUSTOM_ROOT_PASS"
+        ROOT_PASS_WAS_AUTO=false
+        local root_hashed
+        root_hashed=$(printf '%s' "$ROOT_PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash root password (openssl error)."
+        [[ -n "$root_hashed" ]] || die "Root password hash is empty — check openssl installation."
+        usermod -p "$root_hashed" root
+        ok "Root password updated (used by 'sudo -i')."
+    elif ! root_has_password; then
+        local _rrand_raw _rrand_filtered
+        _rrand_raw=$(openssl rand -base64 48)
+        _rrand_filtered=$(printf '%s' "$_rrand_raw" | tr -dc 'A-Za-z0-9!@#_+-')
+        ROOT_PASSWORD="${_rrand_filtered:0:$PASS_LEN}"
+        ROOT_PASS_WAS_AUTO=true
+        local root_hashed
+        root_hashed=$(printf '%s' "$ROOT_PASSWORD" | openssl passwd -6 -stdin) || die "Failed to hash root password (openssl error)."
+        [[ -n "$root_hashed" ]] || die "Root password hash is empty — check openssl installation."
+        usermod -p "$root_hashed" root
+        ok "Root was locked — auto-generated root password (${PASS_LEN} chars, shown in summary)."
+    else
+        ok "Existing root password retained (used by 'sudo -i')."
+    fi
+
     section_end
 }
 
@@ -1138,7 +1248,7 @@ SSHDD
     ok "SSH: password + key login ENABLED."
     warn "Root SSH login: BLOCKED — login as user, then switch to root."
     info "  1. ssh $USERNAME@<server-ip>"
-    info "  2. sudo -i               ← become root (enter $USERNAME's password)"
+    info "  2. sudo -i               ← become root (enter ROOT password)"
     info "  3. exit                  ← leave root, back to $USERNAME"
 
     section_end
@@ -1163,7 +1273,11 @@ setup_sudo() {
 # sudo session active for ${SUDO_TIMEOUT} minutes after password entry
 Defaults:$USERNAME  timestamp_timeout=${SUDO_TIMEOUT}
 
-# ── Full root access — REQUIRES password ─────────────────────────────
+# Require root's password (not the deploy user's) when escalating via sudo / sudo -i.
+# Safe because create_user() ensures root has an active password before this runs.
+Defaults:$USERNAME  rootpw
+
+# ── Full root access — REQUIRES ROOT password ────────────────────────
 # apt install, editing system files, systemctl etc.
 $USERNAME ALL=(ALL:ALL) ALL
 
@@ -1180,7 +1294,7 @@ SUDOERS
         visudo -cf "$f" &>/dev/null || { rm -f "$f"; die "Sudoers syntax error."; }
 
     ok "Sudoers written."
-    ok "Full root:                 sudo -i  or  sudo su -        ($USERNAME password required)"
+    ok "Full root:                 sudo -i  or  sudo su -        (root password required)"
     ok "pm2 service:               sudo systemctl restart pm2-$USERNAME  (NO password)"
 
     section_end
@@ -1665,6 +1779,7 @@ else
         fi
     fi
 fi
+systemctl stop cockpit.service 2>/dev/null || true
 systemctl restart cockpit.socket 2>/dev/null || true
 echo "✔ Added ${_DOM} to ${_CONF} and restarted cockpit.socket."
 ORIGIN_SCRIPT
@@ -1679,8 +1794,17 @@ ListenStream=127.0.0.1:9090
 COCKPITSOCK
 
     systemctl daemon-reload
-    systemctl enable --now cockpit.socket 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done || true
-    ok "Cockpit web console enabled on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
+    systemctl stop cockpit.service 2>/dev/null || true
+    systemctl enable cockpit.socket 2>/dev/null || true
+    if systemctl restart cockpit.socket 2>&1 | while IFS= read -r l; do echo -e "  ${GRY}│  $l${R}"; done; then
+        if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
+            ok "Cockpit web console enabled and restarted on 127.0.0.1:9090 (0 MB idle RAM via socket activation)."
+        else
+            warn "cockpit.socket restarted but is not active — check 'systemctl status cockpit.socket'."
+        fi
+    else
+        warn "Failed to start cockpit.socket — Cockpit may not have installed cleanly."
+    fi
 
     # ── C. PM2 Bridge & Native Cockpit Extension (Node.js & PM2 GUI) ─────────
     info "Installing Cockpit Node.js (PM2) GUI extension..."
@@ -3062,6 +3186,15 @@ print_summary() {
         _row "Password" "(existing password retained)"
     else
         _row "Password" "(custom password -- not shown again)"
+    fi
+
+    if $ROOT_PASS_WAS_AUTO && [[ -n "$ROOT_PASSWORD" ]]; then
+        _row "Root Password" "$ROOT_PASSWORD"
+        _row "" "Save this now -- required for 'sudo -i'."
+    elif [[ -z "$CUSTOM_ROOT_PASS" || "$CUSTOM_ROOT_PASS" == "__KEEP__" ]]; then
+        _row "Root Password" "(existing root password retained)"
+    else
+        _row "Root Password" "(custom root password -- not shown again)"
     fi
 
     _sep
